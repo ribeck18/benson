@@ -2148,7 +2148,7 @@ public final class WakeAndSTTManager {
                 try? await Task.sleep(nanoseconds: 60_000_000_000)
                 guard !Task.isCancelled, let self else { return }
                 let state = AppState.shared
-                guard state.isSessionAwake else { return }
+                guard state.isSessionAwake, !state.alwaysListeningEnabled else { return }
                 if (state.phase == .sleeping || state.phase == .error) && !self.isCommandActive && !JarvisOrchestrator.shared.hasRunningTask {
                     state.isSessionAwake = false
                     if state.phase == .error { state.phase = .sleeping }
@@ -3144,6 +3144,16 @@ public final class WakeAndSTTManager {
         return (memory, app, windowTitle, extraTerms, prompt)
     }
 
+    /// Always Listening: open-mic utterances (not wake word / PTT / manual / stop) must pass Voice ID strictly.
+    nonisolated static func requiresStrictSpeakerCheck(alwaysListening: Bool, fromOpenSession: Bool, isStopOrScroll: Bool) -> Bool {
+        alwaysListening && fromOpenSession && !isStopOrScroll
+    }
+
+    /// Never fails open: a check with no score (model unavailable / not enrolled for this device) is rejected.
+    nonisolated static func strictSpeakerVerdict(_ check: (accepted: Bool, score: Float?)) -> (accepted: Bool, score: Float?) {
+        (check.accepted && check.score != nil, check.score)
+    }
+
     private func awaitSpeakerAcceptance(
         _ task: Task<(accepted: Bool, score: Float?), Never>?,
         finalText: String,
@@ -3291,9 +3301,22 @@ public final class WakeAndSTTManager {
                 isManual: wasManual,
                 isStopOrScroll: wasPureLiveScroll || Self.isExplicitStopIntent(cmd, wakeWord: wakeWord)
             )
-        let speakerVerifyTask: Task<(accepted: Bool, score: Float?), Never>? = shouldVerifySpeaker
-            ? Task { await SpeakerVerifierController.shared.verify(pcm16k: pcmSnapshot, deviceID: speakerDeviceUID) }
-            : nil
+        let strictAlwaysOn = Self.requiresStrictSpeakerCheck(
+            alwaysListening: AppState.shared.alwaysListeningEnabled,
+            fromOpenSession: fromOpenSession,
+            isStopOrScroll: wasPureLiveScroll || Self.isExplicitStopIntent(cmd, wakeWord: wakeWord)
+        )
+        let speakerVerifyTask: Task<(accepted: Bool, score: Float?), Never>?
+        if strictAlwaysOn && !speakerReady {
+            speakerVerifyTask = Task { (false, nil) }
+        } else if shouldVerifySpeaker {
+            speakerVerifyTask = Task {
+                let check = await SpeakerVerifierController.shared.verify(pcm16k: pcmSnapshot, deviceID: speakerDeviceUID)
+                return strictAlwaysOn ? Self.strictSpeakerVerdict(check) : check
+            }
+        } else {
+            speakerVerifyTask = nil
+        }
         let adaptSpeakerIfEligible: @MainActor () -> Void = {
             guard (wasPTT || wasManual), speakerReady, pcmSnapshot.count >= 19_200 else { return }
             let adaptPCM = pcmSnapshot

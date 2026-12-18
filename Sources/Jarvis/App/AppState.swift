@@ -600,6 +600,21 @@ public final class AppState: ObservableObject {
     @Published public var useOpenAIWebSocket: Bool {
         didSet { UserDefaults.standard.set(useOpenAIWebSocket, forKey: "jarvis.useOpenAIWebSocket") }
     }
+    /// Opt-in Always Listening: open session never auto-sleeps; requires Voice ID + a decision model (default OFF).
+    /// "Go to sleep" pauses until the wake word, which resumes always-on listening.
+    @Published public var alwaysListeningEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(alwaysListeningEnabled, forKey: "jarvis.alwaysListening")
+            if alwaysListeningEnabled {
+                useSpeakerVerification = true
+                isSessionAwake = true
+            }
+        }
+    }
+    /// Always Listening is only allowed with an enrolled voice and a Gemini Decision or Jev key.
+    public nonisolated static func canEnableAlwaysListening(hasDecisionKey: Bool, isSpeakerEnrolled: Bool) -> Bool {
+        hasDecisionKey && isSpeakerEnrolled && SpeakerVerifierController.isSupportedOnThisOS
+    }
     /// Opt-in on-device CoreML `wespeaker_v2` speaker verification (macOS 15+, default OFF).
     @Published public var useSpeakerVerification: Bool {
         didSet { UserDefaults.standard.set(useSpeakerVerification, forKey: "jarvis.useSpeakerVerification") }
@@ -716,6 +731,8 @@ public final class AppState: ObservableObject {
         self.useOpenAIFastMode = defaults.object(forKey: "jarvis.useOpenAIFastMode") as? Bool ?? false
         self.useOpenAIWebSocket = defaults.object(forKey: "jarvis.useOpenAIWebSocket") as? Bool ?? false
         self.useSpeakerVerification = defaults.object(forKey: "jarvis.useSpeakerVerification") as? Bool ?? false
+        self.alwaysListeningEnabled = defaults.object(forKey: "jarvis.alwaysListening") as? Bool ?? false
+        self.isSessionAwake = self.alwaysListeningEnabled
         self.useSpeechEnhancement = defaults.object(forKey: "jarvis.useSpeechEnhancement") as? Bool ?? false
         self.pushToTalkTrigger = PushToTalkTrigger(rawValue: defaults.string(forKey: "jarvis.pushToTalkTrigger") ?? "") ?? .off
         self.pushToTalkMode = PushToTalkMode(rawValue: defaults.string(forKey: "jarvis.pushToTalkMode") ?? "") ?? .command

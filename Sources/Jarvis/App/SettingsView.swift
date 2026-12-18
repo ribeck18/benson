@@ -535,6 +535,8 @@ public struct SettingsView: View {
                     .focused($focusedField, equals: .wakeWord)
             }
 
+            alwaysListeningRow
+
             PopoverLiveMicRow()
 
             // Selectable voice transcription engine (persisted across launches)
@@ -1685,6 +1687,24 @@ public struct SettingsView: View {
         let note = appState.speakerStatusNote.lowercased()
         return note.contains("failed") || note.contains("blocked") || note.contains("could not")
             || note.contains("requires") || note.contains("enable wake listening")
+    }
+
+    private var alwaysListeningRow: some View {
+        let canEnable = AppState.canEnableAlwaysListening(
+            hasDecisionKey: appState.hasGeminiDecisionKey || appState.hasJevKey,
+            isSpeakerEnrolled: appState.isSpeakerEnrolled
+        )
+        return Toggle(isOn: $appState.alwaysListeningEnabled) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Always Listening")
+                Text(canEnable || appState.alwaysListeningEnabled
+                     ? "No wake word needed · Voice ID + decision model filter side chatter"
+                     : "Requires Voice ID enrollment and a Gemini Decision or Jev key")
+                    .font(.caption2)
+                    .foregroundStyle(canEnable ? Color.secondary : Color.orange)
+            }
+        }
+        .disabled(!canEnable && !appState.alwaysListeningEnabled)
     }
 
     private var speakerVerifierSubtitle: String {
