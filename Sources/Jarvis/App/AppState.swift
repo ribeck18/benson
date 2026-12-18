@@ -731,8 +731,9 @@ public final class AppState: ObservableObject {
         self.useOpenAIFastMode = defaults.object(forKey: "jarvis.useOpenAIFastMode") as? Bool ?? false
         self.useOpenAIWebSocket = defaults.object(forKey: "jarvis.useOpenAIWebSocket") as? Bool ?? false
         self.useSpeakerVerification = defaults.object(forKey: "jarvis.useSpeakerVerification") as? Bool ?? false
-        self.alwaysListeningEnabled = defaults.object(forKey: "jarvis.alwaysListening") as? Bool ?? false
-        self.isSessionAwake = self.alwaysListeningEnabled
+        let savedAlwaysListening = defaults.object(forKey: "jarvis.alwaysListening") as? Bool ?? false
+        self.alwaysListeningEnabled = savedAlwaysListening
+        self.isSessionAwake = savedAlwaysListening
         self.useSpeechEnhancement = defaults.object(forKey: "jarvis.useSpeechEnhancement") as? Bool ?? false
         self.pushToTalkTrigger = PushToTalkTrigger(rawValue: defaults.string(forKey: "jarvis.pushToTalkTrigger") ?? "") ?? .off
         self.pushToTalkMode = PushToTalkMode(rawValue: defaults.string(forKey: "jarvis.pushToTalkMode") ?? "") ?? .command
