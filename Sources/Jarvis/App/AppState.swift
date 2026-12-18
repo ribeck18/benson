@@ -608,6 +608,9 @@ public final class AppState: ObservableObject {
             if alwaysListeningEnabled {
                 useSpeakerVerification = true
                 isSessionAwake = true
+            } else if oldValue {
+                // Turning the mode off must actually close the always-on open mic (back to wake-word only).
+                WakeAndSTTManager.shared.alwaysListeningDidTurnOff()
             }
         }
     }

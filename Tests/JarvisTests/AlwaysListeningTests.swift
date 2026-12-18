@@ -34,6 +34,17 @@ final class AlwaysListeningTests: XCTestCase {
         XCTAssertFalse(StatusPillController.shouldShowAlwaysOnIndicator(alwaysListening: false, isSessionAwake: true, isWakeListeningEnabled: true))
     }
 
+    func testTurningOffSleepsNowOnlyWhenIdle() {
+        // Idle (including a stale error): toggling Always Listening off goes dormant immediately
+        XCTAssertTrue(WakeAndSTTManager.isIdleForSessionSleep(phase: .sleeping, isCommandActive: false, hasRunningTask: false))
+        XCTAssertTrue(WakeAndSTTManager.isIdleForSessionSleep(phase: .error, isCommandActive: false, hasRunningTask: false))
+        // Busy: never cut off work in progress; the 60s idle timer closes the session afterwards
+        XCTAssertFalse(WakeAndSTTManager.isIdleForSessionSleep(phase: .acting, isCommandActive: false, hasRunningTask: false))
+        XCTAssertFalse(WakeAndSTTManager.isIdleForSessionSleep(phase: .listening, isCommandActive: false, hasRunningTask: false))
+        XCTAssertFalse(WakeAndSTTManager.isIdleForSessionSleep(phase: .sleeping, isCommandActive: true, hasRunningTask: false))
+        XCTAssertFalse(WakeAndSTTManager.isIdleForSessionSleep(phase: .sleeping, isCommandActive: false, hasRunningTask: true))
+    }
+
     func testCanEnableRequiresDecisionKeyAndEnrolledVoice() {
         XCTAssertFalse(AppState.canEnableAlwaysListening(hasDecisionKey: false, isSpeakerEnrolled: true))
         XCTAssertFalse(AppState.canEnableAlwaysListening(hasDecisionKey: true, isSpeakerEnrolled: false))

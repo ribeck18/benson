@@ -2140,6 +2140,32 @@ public final class WakeAndSTTManager {
         return await verifier.enrollSinglePhrase(pcm16k: samples, deviceID: deviceUID)
     }
 
+    /// Benson is idle enough to close the open session without cutting off work in progress.
+    nonisolated static func isIdleForSessionSleep(phase: JarvisPhase, isCommandActive: Bool, hasRunningTask: Bool) -> Bool {
+        (phase == .sleeping || phase == .error) && !isCommandActive && !hasRunningTask
+    }
+
+    /// Always Listening was switched off: close the always-on open mic so only the wake word wakes Benson.
+    /// Idle → go dormant now (same as "go to sleep"). Busy → let the task finish, then the normal 60s
+    /// idle timer (which never runs while always-on is enabled) puts the session to sleep.
+    public func alwaysListeningDidTurnOff() {
+        let state = AppState.shared
+        guard state.isSessionAwake else { return }
+        if Self.isIdleForSessionSleep(
+            phase: state.phase,
+            isCommandActive: isCommandActive,
+            hasRunningTask: JarvisOrchestrator.shared.hasRunningTask
+        ) {
+            idleSleepTimer?.cancel()
+            idleSleepTimer = nil
+            JarvisOrchestrator.shared.sleepListening(
+                reason: "Always Listening off — say \"\(state.wakeWord)\" to wake"
+            )
+        } else {
+            resetOpenSessionIdleTimer()
+        }
+    }
+
     /// Auto-sleep open-session listening after 60s of true inactivity (loops safely if Jarvis is still working).
     public func resetOpenSessionIdleTimer() {
         idleSleepTimer?.cancel()
@@ -2149,7 +2175,11 @@ public final class WakeAndSTTManager {
                 guard !Task.isCancelled, let self else { return }
                 let state = AppState.shared
                 guard state.isSessionAwake, !state.alwaysListeningEnabled else { return }
-                if (state.phase == .sleeping || state.phase == .error) && !self.isCommandActive && !JarvisOrchestrator.shared.hasRunningTask {
+                if Self.isIdleForSessionSleep(
+                    phase: state.phase,
+                    isCommandActive: self.isCommandActive,
+                    hasRunningTask: JarvisOrchestrator.shared.hasRunningTask
+                ) {
                     state.isSessionAwake = false
                     if state.phase == .error { state.phase = .sleeping }
                     state.appendLog("Open session auto-slept after 60s idle")
