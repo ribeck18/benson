@@ -38,7 +38,7 @@ final class AlwaysListeningTests: XCTestCase {
         // Idle (including a stale error): toggling Always Listening off goes dormant immediately
         XCTAssertTrue(WakeAndSTTManager.isIdleForSessionSleep(phase: .sleeping, isCommandActive: false, hasRunningTask: false))
         XCTAssertTrue(WakeAndSTTManager.isIdleForSessionSleep(phase: .error, isCommandActive: false, hasRunningTask: false))
-        // Busy: never cut off work in progress; the 60s idle timer closes the session afterwards
+        // Busy: never cut off work in progress; the session closes when it ends
         XCTAssertFalse(WakeAndSTTManager.isIdleForSessionSleep(phase: .acting, isCommandActive: false, hasRunningTask: false))
         XCTAssertFalse(WakeAndSTTManager.isIdleForSessionSleep(phase: .listening, isCommandActive: false, hasRunningTask: false))
         XCTAssertFalse(WakeAndSTTManager.isIdleForSessionSleep(phase: .sleeping, isCommandActive: true, hasRunningTask: false))
@@ -105,6 +105,114 @@ final class AlwaysListeningTests: XCTestCase {
             requirement.set(true)
             XCTAssertTrue(state.alwaysListeningActive, requirement.name)
             XCTAssertFalse(state.isSessionAwake, requirement.name)
+        }
+    }
+
+    func testOnlyUnpromptedOpenMicSpeechIsPassive() {
+        XCTAssertTrue(WakeAndSTTManager.isPassiveOpenMicCapture(isCommandActive: true, viaWakeWord: false, viaManualTrigger: false))
+        XCTAssertFalse(WakeAndSTTManager.isPassiveOpenMicCapture(isCommandActive: true, viaWakeWord: true, viaManualTrigger: false))
+        XCTAssertFalse(WakeAndSTTManager.isPassiveOpenMicCapture(isCommandActive: true, viaWakeWord: false, viaManualTrigger: true))
+        XCTAssertFalse(WakeAndSTTManager.isPassiveOpenMicCapture(isCommandActive: false, viaWakeWord: false, viaManualTrigger: false))
+    }
+
+    /// Turns the mode on with every requirement met, runs `body`, then restores the shared state.
+    @MainActor
+    private func withAlwaysListeningOn(_ body: (AppState, WakeAndSTTManager) async throws -> Void) async throws {
+        try XCTSkipUnless(SpeakerVerifierController.isSupportedOnThisOS)
+        let state = AppState.shared
+        let manager = WakeAndSTTManager.shared
+        let saved = (state.alwaysListeningEnabled, state.useSpeakerVerification, state.isSpeakerEnrolledForCurrentMic,
+                     state.hasJevKey, state.isSessionAwake, state.enableChimes, state.phase)
+        let defaults = UserDefaults.standard
+        let keys = ["jarvis.alwaysListening", "jarvis.useSpeakerVerification", "jarvis.enableChimes"]
+        let savedDefaults = keys.map { defaults.object(forKey: $0) }
+        let savedHandler = manager.onCommandReady
+        defer {
+            manager.cancelPendingCaptureForExternalCommand()
+            manager.onCommandReady = savedHandler
+            state.phase = saved.6
+            state.alwaysListeningEnabled = saved.0
+            state.useSpeakerVerification = saved.1
+            state.isSpeakerEnrolledForCurrentMic = saved.2
+            state.hasJevKey = saved.3
+            state.isSessionAwake = saved.4
+            state.enableChimes = saved.5
+            for (key, value) in zip(keys, savedDefaults) { defaults.set(value, forKey: key) }
+        }
+        state.enableChimes = false
+        state.phase = .sleeping
+        state.hasJevKey = true
+        state.isSpeakerEnrolledForCurrentMic = true
+        state.alwaysListeningEnabled = true
+        XCTAssertTrue(state.alwaysListeningActive)
+        XCTAssertTrue(state.isSessionAwake)
+        try await body(state, manager)
+    }
+
+    /// Waits for `condition`, giving up after a few seconds.
+    @MainActor
+    private func waitUntil(_ condition: () -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(5)
+        while !condition(), Date() < deadline { try await Task.sleep(nanoseconds: 20_000_000) }
+    }
+
+    /// Chatter being captured when the mode goes off is dropped and the mic closes right away.
+    @MainActor
+    func testTurningOffDuringRoomSpeechClosesTheOpenMic() async throws {
+        let turnOffs: [(name: String, run: (AppState) -> Void)] = [
+            ("toggle", { $0.alwaysListeningEnabled = false }),
+            ("Voice ID off", { $0.useSpeakerVerification = false }),
+            ("mic without a profile", { $0.isSpeakerEnrolledForCurrentMic = false })
+        ]
+        for turnOff in turnOffs {
+            try await withAlwaysListeningOn { state, manager in
+                var commands: [String] = []
+                manager.onCommandReady = { text, _ in commands.append(text) }
+                manager.handleTranscript("my brother said he would bring the boat", isFinal: false)
+                XCTAssertTrue(manager.isCommandActive, turnOff.name)
+
+                turnOff.run(state)
+                XCTAssertFalse(state.isSessionAwake, turnOff.name)
+                XCTAssertFalse(manager.isCommandActive, turnOff.name)
+
+                manager.handleTranscript("and then we drove out to the lake", isFinal: true)
+                XCTAssertFalse(manager.isCommandActive, turnOff.name)
+                XCTAssertEqual(commands, [], turnOff.name)
+            }
+        }
+    }
+
+    /// Work in progress is left to finish, but room speech can't start anything or postpone closing the mic.
+    @MainActor
+    func testTurningOffWhileWorkingClosesWhenTheTaskEnds() async throws {
+        try await withAlwaysListeningOn { state, manager in
+            state.phase = .acting
+            state.alwaysListeningEnabled = false
+            XCTAssertTrue(state.isSessionAwake)
+            XCTAssertEqual(state.phase, .acting)
+
+            state.phase = .sleeping
+            manager.handleTranscript("casual conversation about dinner", isFinal: false)
+            XCTAssertFalse(manager.isCommandActive)
+            try await self.waitUntil { !state.isSessionAwake }
+            XCTAssertFalse(state.isSessionAwake)
+        }
+    }
+
+    /// Saying the wake word after switching off starts an ordinary session that the pending close must not end.
+    @MainActor
+    func testWakeWordCancelsThePendingClose() async throws {
+        try await withAlwaysListeningOn { state, manager in
+            state.phase = .acting
+            state.alwaysListeningEnabled = false
+            manager.handleTranscript("\(state.wakeWord) open my calendar", isFinal: false)
+            XCTAssertTrue(manager.isCommandActive)
+
+            manager.cancelPendingCaptureForExternalCommand()
+            state.phase = .sleeping
+            // Longer than the pending-close check interval
+            try await Task.sleep(nanoseconds: 600_000_000)
+            XCTAssertTrue(state.isSessionAwake)
         }
     }
 

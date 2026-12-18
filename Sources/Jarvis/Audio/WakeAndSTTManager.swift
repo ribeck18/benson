@@ -1136,7 +1136,7 @@ public final class WakeAndSTTManager {
     private var consecutiveOnDeviceErrors = 0
     private var lastLoggedError = ""
     private var sessionGeneration: Int = 0
-    private var isCommandActive = false {
+    private(set) var isCommandActive = false {
         didSet {
             requestBox.setCommandActive(isCommandActive)
             EarlybirdLocalSTT.shared.setCommandActive(isCommandActive)
@@ -1213,6 +1213,8 @@ public final class WakeAndSTTManager {
     private var recycleTimer: Task<Void, Never>?
     private var restartTimer: Task<Void, Never>?
     private var idleSleepTimer: Task<Void, Never>?
+    /// Non-nil while Always Listening is off/paused but a task is still running: the session closes when it ends.
+    private var closeSessionWhenIdleTask: Task<Void, Never>?
     private var smartTurnTask: Task<Void, Never>?
     private var isEnrollingSpeaker = false
     private var smartTurnStartedAt: CFAbsoluteTime = 0
@@ -1977,6 +1979,7 @@ public final class WakeAndSTTManager {
             DarianTTSPlayer.shared.stop(unmuteImmediately: true, skipEchoTail: true)
         }
         AppState.shared.isSessionAwake = true
+        cancelSessionCloseWhenIdle()
         resetOpenSessionIdleTimer()
         if !isRunning {
             startListening()
@@ -2082,6 +2085,7 @@ public final class WakeAndSTTManager {
     /// Manually trigger listening (via Option+Space or menu bar) without saying "Jarvis".
     public func triggerManualListen() {
         AppState.shared.isSessionAwake = true
+        cancelSessionCloseWhenIdle()
         resetOpenSessionIdleTimer()
         if !isRunning {
             startListening()
@@ -2150,12 +2154,25 @@ public final class WakeAndSTTManager {
         (phase == .sleeping || phase == .error) && !hasRunningTask
     }
 
+    /// Room speech picked up by the open mic, as opposed to a capture the user started (wake word / PTT / manual).
+    nonisolated static func isPassiveOpenMicCapture(isCommandActive: Bool, viaWakeWord: Bool, viaManualTrigger: Bool) -> Bool {
+        isCommandActive && !viaWakeWord && !viaManualTrigger
+    }
+
     /// Always Listening was switched off or paused: close the always-on open mic so only the wake word wakes Benson.
-    /// Idle → go dormant now (same as "go to sleep"). Busy → let the task finish, then the normal 60s
-    /// idle timer (which never runs while always-on is enabled) puts the session to sleep.
+    /// Room speech being captured is not work in progress: it is dropped, so ongoing chatter can't hold the mic open.
+    /// Idle → go dormant now (same as "go to sleep"). Busy → let the task finish, then go dormant.
     public func alwaysListeningDidTurnOff() {
         let state = AppState.shared
         guard state.isSessionAwake else { return }
+        cancelSessionCloseWhenIdle()
+        if Self.isPassiveOpenMicCapture(
+            isCommandActive: isCommandActive,
+            viaWakeWord: capturedViaWakeWord,
+            viaManualTrigger: capturedViaManualTrigger
+        ) {
+            cancelPendingCaptureForExternalCommand()
+        }
         if Self.isIdleForSessionSleep(
             phase: state.phase,
             isCommandActive: isCommandActive,
@@ -2167,8 +2184,42 @@ public final class WakeAndSTTManager {
                 reason: "Always Listening \(state.alwaysListeningEnabled ? "paused" : "off") — say \"\(state.wakeWord)\" to wake"
             )
         } else {
-            resetOpenSessionIdleTimer()
+            closeSessionWhenIdle()
         }
+    }
+
+    /// Closes the session as soon as the current work ends. Unlike the 60s idle timer, speech can't postpone it.
+    /// Only the user explicitly starting a new session (wake word / PTT / manual) or re-enabling the mode cancels it.
+    private func closeSessionWhenIdle() {
+        closeSessionWhenIdleTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                guard !Task.isCancelled, let self else { return }
+                let state = AppState.shared
+                guard state.isSessionAwake, !state.alwaysListeningActive else {
+                    self.closeSessionWhenIdleTask = nil
+                    return
+                }
+                if Self.isIdleForSessionSleep(
+                    phase: state.phase,
+                    isCommandActive: self.isCommandActive,
+                    hasRunningTask: JarvisOrchestrator.shared.hasRunningTask
+                ) {
+                    self.closeSessionWhenIdleTask = nil
+                    self.idleSleepTimer?.cancel()
+                    self.idleSleepTimer = nil
+                    state.isSessionAwake = false
+                    if state.phase == .error { state.phase = .sleeping }
+                    state.appendLog("Always Listening ended after the current task — say \"\(state.wakeWord)\" to wake")
+                    return
+                }
+            }
+        }
+    }
+
+    private func cancelSessionCloseWhenIdle() {
+        closeSessionWhenIdleTask?.cancel()
+        closeSessionWhenIdleTask = nil
     }
 
     /// Auto-sleep open-session listening after 60s of true inactivity (loops safely if Jarvis is still working).
@@ -2580,7 +2631,7 @@ public final class WakeAndSTTManager {
 
     // MARK: - Live Transcript Handling
 
-    private func handleTranscript(_ fullText: String, isFinal: Bool) {
+    func handleTranscript(_ fullText: String, isFinal: Bool) {
         guard !isEnrollingSpeaker else { return }
         let lower = fullText.lowercased()
         let appState = AppState.shared
@@ -2823,6 +2874,7 @@ public final class WakeAndSTTManager {
                     return
                 }
                 appState.isSessionAwake = true
+                cancelSessionCloseWhenIdle()
                 resetOpenSessionIdleTimer()
                 activateCommandCapture(
                     initialCommand: afterWake,
@@ -2841,7 +2893,9 @@ public final class WakeAndSTTManager {
         //      WITHOUT cancelling the running job or requiring you to repeat the wake word!
         let cleanOpenTail = tailText.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
         let allowShortScrollCue = isInScrollFlow && cleanOpenTail == "up"
+        //    - While closing after Always Listening was turned off: wake word only, so room speech is ignored
         if appState.isSessionAwake,
+           closeSessionWhenIdleTask == nil || appState.alwaysListeningActive,
            !isCommittingCommand,
            cloudRefineTask == nil,
            appState.phase != .confirming,
