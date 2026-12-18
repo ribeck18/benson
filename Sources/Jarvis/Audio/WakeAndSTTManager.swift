@@ -3308,7 +3308,7 @@ public final class WakeAndSTTManager {
         )
         let speakerVerifyTask: Task<(accepted: Bool, score: Float?), Never>?
         if strictAlwaysOn && !speakerReady {
-            speakerVerifyTask = Task { (false, nil) }
+            speakerVerifyTask = Task { (accepted: false, score: nil) }
         } else if shouldVerifySpeaker {
             speakerVerifyTask = Task {
                 let check = await SpeakerVerifierController.shared.verify(pcm16k: pcmSnapshot, deviceID: speakerDeviceUID)
