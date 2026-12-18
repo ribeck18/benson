@@ -984,6 +984,15 @@ public struct SettingsView: View {
             }
         }
 
+        Toggle(isOn: $appState.enableLiveSpeechLoop) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Act While Talking")
+                Text("Acts mid-sentence (a request every ~250 ms with the newest frame). More requests per command.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+
         Toggle(isOn: $appState.useSpeculativeTriageOverlap) {
             VStack(alignment: .leading, spacing: 1) {
                 Text("Speculative Open-Mic Overlap")

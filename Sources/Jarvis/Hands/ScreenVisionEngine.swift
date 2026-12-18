@@ -631,6 +631,16 @@ public final class ScreenVisionEngine: @unchecked Sendable {
         }
     }
 
+    /// Live-speech loop: hold the ring at 12 FPS while the user talks so each live request gets the newest frame.
+    /// Balanced with `endLiveHighFPSHold()`; independent of the `.acting` phase boost.
+    public func beginLiveHighFPSHold() {
+        beginSettleHighFPS()
+    }
+
+    public func endLiveHighFPSHold() {
+        endSettleHighFPS()
+    }
+
     private func beginSettleHighFPS() {
         let shouldUpdate: Bool = lock.withLock {
             settleHighFPSCount += 1

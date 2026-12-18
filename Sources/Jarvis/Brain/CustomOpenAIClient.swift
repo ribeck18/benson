@@ -170,7 +170,7 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
             req.setValue("Jarvis Desktop", forHTTPHeaderField: "X-Title")
-            req.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes, .sortedKeys])
+            req.httpBody = try JarvisPrompts.encodeRequestBody(body)
             return req
         }
 
@@ -210,7 +210,7 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         }
 
         var sseDecoder = SSELineDecoder()
-        var scanner = StreamingActionScanner()
+        var scanner = StreamingActionScanner(requireAddressedGate: payload.requireAddressedGate)
         var sayScanner = StreamingSayScanner()
         var argBuffer = ""
         var textBuffer = ""
@@ -311,7 +311,7 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         }
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("Jarvis Desktop", forHTTPHeaderField: "X-Title")
-        req.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes, .sortedKeys])
+        req.httpBody = try JarvisPrompts.encodeRequestBody(body)
 
         let (data, response) = try await session.data(for: req)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0

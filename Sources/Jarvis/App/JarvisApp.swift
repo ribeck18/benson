@@ -31,6 +31,12 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         WakeAndSTTManager.shared.onSteeringNote = { note, fromOpenSession in
             JarvisOrchestrator.shared.injectSteeringNote(note, fromOpenSession: fromOpenSession)
         }
+        WakeAndSTTManager.shared.onLiveSpeechPartial = { text, fromOpenSession in
+            JarvisOrchestrator.shared.liveSpeechPartial(text, fromOpenSession: fromOpenSession)
+        }
+        WakeAndSTTManager.shared.onLiveSpeechEnded = {
+            JarvisOrchestrator.shared.liveSpeechEnded()
+        }
         WakeAndSTTManager.shared.onSpeculativeTarget = { target in
             JarvisOrchestrator.shared.handleSpeculativeTarget(target)
         }

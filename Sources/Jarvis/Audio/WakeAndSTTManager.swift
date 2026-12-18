@@ -1092,6 +1092,10 @@ public final class WakeAndSTTManager {
     public var onSleepListening: (() -> Void)?
     public var onConfirmationDecision: ((Bool) -> Void)?
     public var onSmartDictationReady: ((String) -> Void)?
+    /// Live speech loop: the in-progress command text changed (fires on every new word while capturing).
+    public var onLiveSpeechPartial: ((String, Bool) -> Void)?
+    /// Live speech loop: capture ended (endpoint / reset) — stop looping; in-flight work continues.
+    public var onLiveSpeechEnded: (() -> Void)?
     /// Optional ~20 Hz voice-level callback active ONLY while `setListeningMeterActive(true)` (0% idle cost).
     public var onListeningVoiceLevel: (@MainActor (Float) -> Void)?
 
@@ -1138,6 +1142,9 @@ public final class WakeAndSTTManager {
     private var sessionGeneration: Int = 0
     private var isCommandActive = false {
         didSet {
+            if oldValue && !isCommandActive {
+                onLiveSpeechEnded?()
+            }
             requestBox.setCommandActive(isCommandActive)
             EarlybirdLocalSTT.shared.setCommandActive(isCommandActive)
             syncEarlybirdGuessGate()
@@ -2746,6 +2753,17 @@ public final class WakeAndSTTManager {
                     onSpeculativeTarget?(target)
                 }
 
+                // Live speech loop: hand every new word to the orchestrator so it can act WHILE the user talks.
+                if contentActuallyChanged,
+                   !isSteeringCapture,
+                   !isLiveDictating,
+                   !isLiveScrollingPure,
+                   !(capturedViaPushToTalk && pttModeAtCapture == .smartDictation) {
+                    let fromOpen = !capturedViaWakeWord && !capturedViaManualTrigger && !capturedViaPushToTalk
+                        && appState.isSessionAwake
+                    onLiveSpeechPartial?(cmd, fromOpen)
+                }
+
                 // Reset fallback silence timer ONLY on non-final word changes (never while holding Push-to-Talk!)
                 if contentActuallyChanged && !effectiveFinal && !capturedViaPushToTalk {
                     let waitMs = Self.recommendedSilenceMs(for: cmd)
@@ -3040,6 +3058,11 @@ public final class WakeAndSTTManager {
             if !isLiveDictating && !isLiveScrollingPure, let target = Self.extractSpeculativeTarget(from: latestCommandText) {
                 hasFiredSpeculativeTarget = true
                 onSpeculativeTarget?(target)
+            }
+            // Live speech loop: words that arrived together with the wake word count too.
+            if !isLiveDictating && !isLiveScrollingPure && !(capturedViaPushToTalk && pttModeAtCapture == .smartDictation) {
+                let fromOpen = !viaWakeWord && !manualTrigger && !capturedViaPushToTalk && AppState.shared.isSessionAwake
+                onLiveSpeechPartial?(latestCommandText, fromOpen)
             }
         }
 

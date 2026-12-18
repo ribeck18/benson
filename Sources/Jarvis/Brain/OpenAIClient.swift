@@ -66,7 +66,7 @@ public final class OpenAIClient: JarvisLLMClient, @unchecked Sendable {
         guard useWebSocketMode, !apiKey.isEmpty, !modelID.isEmpty else { return }
         let fastMode = useFastMode
         let event = buildWebSocketPrewarmEvent(modelID: modelID, systemPrompt: systemPrompt, fastMode: fastMode)
-        guard let data = try? JSONSerialization.data(withJSONObject: event, options: [.withoutEscapingSlashes, .sortedKeys]),
+        guard let data = try? JarvisPrompts.encodeRequestBody(event),
               let json = String(data: data, encoding: .utf8) else {
             return
         }
@@ -153,7 +153,7 @@ public final class OpenAIClient: JarvisLLMClient, @unchecked Sendable {
         var currentEffort = payload.reasoningEffort.openAIValue(modelID: payload.modelID, tier: payload.tier)
         var currentDetail = Self.defaultImageDetail
 
-        if useWebSocketMode {
+        if useWebSocketMode && payload.allowPersistentSession {
             do {
                 let parsed = try await wsSession.executeTurn(
                     payload: payload,
@@ -244,7 +244,7 @@ public final class OpenAIClient: JarvisLLMClient, @unchecked Sendable {
         req.setValue("Bearer \(payload.apiKey)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-        req.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes, .sortedKeys])
+        req.httpBody = try JarvisPrompts.encodeRequestBody(body)
 
         let (status, chunkStream) = try await LLMNetworking.streamData(for: req)
         guard (200..<300).contains(status) else {
@@ -254,7 +254,7 @@ public final class OpenAIClient: JarvisLLMClient, @unchecked Sendable {
         }
 
         var sseDecoder = SSELineDecoder()
-        var accumulator = ResponsesStreamAccumulator()
+        var accumulator = ResponsesStreamAccumulator(requireAddressedGate: payload.requireAddressedGate)
 
         for try await chunk in chunkStream {
             if Task.isCancelled { throw CancellationError() }
@@ -313,7 +313,7 @@ public final class OpenAIClient: JarvisLLMClient, @unchecked Sendable {
         req.assumesHTTP3Capable = true
         req.setValue("Bearer \(payload.apiKey)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes, .sortedKeys])
+        req.httpBody = try JarvisPrompts.encodeRequestBody(body)
 
         let (data, response) = try await session.data(for: req)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
@@ -429,7 +429,7 @@ public final class OpenAIClient: JarvisLLMClient, @unchecked Sendable {
         if canChain, let prevID = previousResponseID {
             event["previous_response_id"] = prevID
         }
-        let data = try JSONSerialization.data(withJSONObject: event, options: [.withoutEscapingSlashes, .sortedKeys])
+        let data = try JarvisPrompts.encodeRequestBody(event)
         guard let json = String(data: data, encoding: .utf8) else {
             throw LLMClientError.invalidResponse("Failed to encode OpenAI WebSocket frame")
         }
@@ -610,7 +610,7 @@ public final class OpenAIClient: JarvisLLMClient, @unchecked Sendable {
 
 /// Shared incremental event accumulator used by both REST SSE and WebSocket Responses API transports.
 private struct ResponsesStreamAccumulator {
-    private var scanner = StreamingActionScanner()
+    private var scanner: StreamingActionScanner
     private var sayScanner = StreamingSayScanner()
     private var argBuffer = ""
     private var activeItemID: String?
@@ -621,6 +621,10 @@ private struct ResponsesStreamAccumulator {
     private(set) var responseID: String?
     private(set) var emittedStreamingOutput = false
     private(set) var isTerminal = false
+
+    init(requireAddressedGate: Bool = false) {
+        scanner = StreamingActionScanner(requireAddressedGate: requireAddressedGate)
+    }
 
     mutating func handleEvent(
         _ data: Data,
@@ -970,7 +974,7 @@ private actor OpenAIWebSocketSession {
             throw WebSocketFallbackError(underlying: error, alreadyEmittedOutput: false)
         }
 
-        var accumulator = ResponsesStreamAccumulator()
+        var accumulator = ResponsesStreamAccumulator(requireAddressedGate: payload.requireAddressedGate)
         let cancelSlot = self.slot
 
         do {

@@ -390,6 +390,11 @@ public struct LLMRequestPayload: Sendable {
     public let apiKey: String
     public let customBaseURL: String?
     public let reasoningEffort: ReasoningEffortLevel
+    /// Hold streamed actions until the model's root `"ignore": false` has streamed (open mic / live speech),
+    /// so mid-stream execution never acts on side chatter.
+    public let requireAddressedGate: Bool
+    /// False for concurrent, throwaway live-speech ticks: skip stateful transports (OpenAI WebSocket chaining).
+    public let allowPersistentSession: Bool
 
     public init(
         systemPrompt: String,
@@ -398,7 +403,9 @@ public struct LLMRequestPayload: Sendable {
         modelID: String,
         apiKey: String,
         customBaseURL: String? = nil,
-        reasoningEffort: ReasoningEffortLevel = .lowest
+        reasoningEffort: ReasoningEffortLevel = .lowest,
+        requireAddressedGate: Bool = false,
+        allowPersistentSession: Bool = true
     ) {
         self.systemPrompt = systemPrompt
         self.messages = messages
@@ -407,6 +414,8 @@ public struct LLMRequestPayload: Sendable {
         self.apiKey = apiKey
         self.customBaseURL = customBaseURL
         self.reasoningEffort = reasoningEffort
+        self.requireAddressedGate = requireAddressedGate
+        self.allowPersistentSession = allowPersistentSession
     }
 }
 
@@ -485,8 +494,13 @@ public struct StreamingActionScanner: Sendable {
         case awaitingActionsArray
         case insideActionsArray
         case capturingActionObject
-        case finishedActionsArray
+        case awaitingFlagColon
+        case readingFlagValue
     }
+
+    /// Open-mic / live-speech gate: hold streamed actions until the root `"ignore": false` flag has streamed,
+    /// so side chatter never moves the mouse while still letting addressed commands act mid-stream.
+    private let requireAddressedGate: Bool
 
     private var phase: Phase = .scanningRoot
     private var rootBraceDepth = 0
@@ -495,121 +509,205 @@ public struct StreamingActionScanner: Sendable {
     private var currentKey = ""
     private var actionBuffer = ""
     private var actionBraceDepth = 0
+    /// True once the `actions` array closed (or an element failed to decode): never emit further actions.
+    private var actionsClosed = false
+    private var pendingFlagKey = ""
+    private var flagLiteral = ""
+    private var heldSteps: [ActionStep] = []
+    private var ready: [ActionStep] = []
 
-    public init() {}
+    /// Root-level `ignore` value once streamed (nil until seen).
+    public private(set) var ignoreFlag: Bool?
+    /// Root-level `sleep_listening` value once streamed (nil until seen).
+    public private(set) var sleepFlag: Bool?
+
+    public init(requireAddressedGate: Bool = false) {
+        self.requireAddressedGate = requireAddressedGate
+    }
+
+    /// Actions held back by the addressed gate (released when `ignore: false` streams, dropped on `ignore: true`).
+    public var heldStepCount: Int { heldSteps.count }
 
     public mutating func feed(_ chunk: String) -> [ActionStep] {
-        var ready: [ActionStep] = []
-        guard phase != .finishedActionsArray else { return ready }
-
+        ready = []
         for ch in chunk {
-            switch phase {
-            case .finishedActionsArray:
-                return ready
+            process(ch)
+        }
+        let out = ready
+        ready = []
+        return out
+    }
 
-            case .scanningRoot:
-                if inString {
-                    if escaped {
-                        escaped = false
-                    } else if ch == "\\" {
-                        escaped = true
-                    } else if ch == "\"" {
-                        inString = false
-                    }
-                    continue
-                }
-                if ch == "{" {
-                    rootBraceDepth += 1
-                } else if ch == "}" {
-                    rootBraceDepth = max(0, rootBraceDepth - 1)
-                } else if ch == "\"" {
-                    if rootBraceDepth == 1 {
-                        currentKey = ""
-                        phase = .readingKey
-                    } else {
-                        inString = true
-                    }
-                }
+    private var isGateRejected: Bool {
+        ignoreFlag == true || sleepFlag == true
+    }
 
-            case .readingKey:
+    private mutating func emit(_ step: ActionStep) {
+        if isGateRejected { return }
+        if requireAddressedGate && ignoreFlag == nil {
+            heldSteps.append(step)
+            return
+        }
+        ready.append(step)
+    }
+
+    private mutating func resolveFlag(_ key: String, value: Bool) {
+        if key == "ignore" {
+            ignoreFlag = value
+        } else if key == "sleep_listening" {
+            sleepFlag = value
+        }
+        if isGateRejected {
+            heldSteps = []
+        } else if ignoreFlag == false && !heldSteps.isEmpty {
+            ready.append(contentsOf: heldSteps)
+            heldSteps = []
+        }
+    }
+
+    private mutating func process(_ ch: Character) {
+        switch phase {
+        case .scanningRoot:
+            if inString {
                 if escaped {
-                    currentKey.append(ch)
                     escaped = false
                 } else if ch == "\\" {
                     escaped = true
                 } else if ch == "\"" {
-                    if currentKey == "actions" {
-                        phase = .awaitingActionsColon
-                    } else {
-                        phase = .scanningRoot
-                    }
-                } else {
-                    currentKey.append(ch)
-                }
-
-            case .awaitingActionsColon:
-                if ch.isWhitespace { continue }
-                if ch == ":" {
-                    phase = .awaitingActionsArray
-                } else {
-                    phase = .scanningRoot
-                }
-
-            case .awaitingActionsArray:
-                if ch.isWhitespace { continue }
-                if ch == "[" {
-                    phase = .insideActionsArray
-                } else {
-                    phase = .scanningRoot
-                }
-
-            case .insideActionsArray:
-                if ch.isWhitespace || ch == "," { continue }
-                if ch == "{" {
-                    actionBuffer = "{"
-                    actionBraceDepth = 1
                     inString = false
-                    escaped = false
-                    phase = .capturingActionObject
-                } else if ch == "]" {
-                    phase = .finishedActionsArray
                 }
-
-            case .capturingActionObject:
-                actionBuffer.append(ch)
-                if inString {
-                    if escaped {
-                        escaped = false
-                    } else if ch == "\\" {
-                        escaped = true
-                    } else if ch == "\"" {
-                        inString = false
-                    }
+                return
+            }
+            if ch == "{" {
+                rootBraceDepth += 1
+            } else if ch == "}" {
+                rootBraceDepth = max(0, rootBraceDepth - 1)
+            } else if ch == "\"" {
+                if rootBraceDepth == 1 {
+                    currentKey = ""
+                    phase = .readingKey
                 } else {
-                    if ch == "\"" {
-                        inString = true
-                    } else if ch == "{" {
-                        actionBraceDepth += 1
-                    } else if ch == "}" {
-                        actionBraceDepth -= 1
-                        if actionBraceDepth == 0 {
-                            if let data = actionBuffer.data(using: .utf8),
-                               let step = try? JarvisPrompts.decodeActionStep(from: data) {
-                                ready.append(step)
-                                actionBuffer = ""
-                                phase = .insideActionsArray
-                            } else {
-                                // Stop streaming further actions if an element fails decode so post-stream
-                                // `dropFirst(streamExecutedCount)` stays strictly index-aligned!
-                                actionBuffer = ""
-                                phase = .finishedActionsArray
-                            }
+                    inString = true
+                }
+            }
+
+        case .readingKey:
+            if escaped {
+                currentKey.append(ch)
+                escaped = false
+            } else if ch == "\\" {
+                escaped = true
+            } else if ch == "\"" {
+                if currentKey == "actions" && !actionsClosed {
+                    phase = .awaitingActionsColon
+                } else if currentKey == "ignore" || currentKey == "sleep_listening" {
+                    pendingFlagKey = currentKey
+                    phase = .awaitingFlagColon
+                } else {
+                    // Root VALUES that are strings re-enter here too; skip them as plain root strings.
+                    phase = .scanningRoot
+                }
+            } else {
+                currentKey.append(ch)
+            }
+
+        case .awaitingFlagColon:
+            if ch.isWhitespace { return }
+            if ch == ":" {
+                flagLiteral = ""
+                phase = .readingFlagValue
+            } else {
+                phase = .scanningRoot
+                process(ch)
+            }
+
+        case .readingFlagValue:
+            if ch.isLetter {
+                flagLiteral.append(ch)
+                return
+            }
+            if ch.isWhitespace && flagLiteral.isEmpty { return }
+            if flagLiteral == "true" {
+                resolveFlag(pendingFlagKey, value: true)
+            } else if flagLiteral == "false" {
+                resolveFlag(pendingFlagKey, value: false)
+            }
+            pendingFlagKey = ""
+            flagLiteral = ""
+            phase = .scanningRoot
+            process(ch)
+
+        case .awaitingActionsColon:
+            if ch.isWhitespace { return }
+            if ch == ":" {
+                phase = .awaitingActionsArray
+            } else {
+                phase = .scanningRoot
+            }
+
+        case .awaitingActionsArray:
+            if ch.isWhitespace { return }
+            if ch == "[" {
+                phase = .insideActionsArray
+            } else {
+                phase = .scanningRoot
+            }
+
+        case .insideActionsArray:
+            if ch.isWhitespace || ch == "," { return }
+            if ch == "{" {
+                actionBuffer = "{"
+                actionBraceDepth = 1
+                inString = false
+                escaped = false
+                phase = .capturingActionObject
+            } else if ch == "]" {
+                actionsClosed = true
+                phase = .scanningRoot
+            }
+
+        case .capturingActionObject:
+            actionBuffer.append(ch)
+            if inString {
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    inString = false
+                }
+            } else {
+                if ch == "\"" {
+                    inString = true
+                } else if ch == "{" {
+                    actionBraceDepth += 1
+                } else if ch == "}" {
+                    actionBraceDepth -= 1
+                    if actionBraceDepth == 0 {
+                        if let data = actionBuffer.data(using: .utf8),
+                           let step = try? JarvisPrompts.decodeActionStep(from: data) {
+                            actionBuffer = ""
+                            phase = .insideActionsArray
+                            emit(step)
+                        } else {
+                            // Stop streaming further actions if an element fails decode so post-stream
+                            // `dropFirst(streamExecutedCount)` stays strictly index-aligned!
+                            actionBuffer = ""
+                            actionsClosed = true
+                            skipRestOfActionsArray()
                         }
                     }
                 }
             }
         }
-        return ready
+    }
+
+    /// After a decode failure we are still inside the `actions` array; keep scanning root-level keys
+    /// (e.g. a trailing `ignore`) while treating the rest of the array's objects as nested (depth >= 2).
+    private mutating func skipRestOfActionsArray() {
+        inString = false
+        escaped = false
+        phase = .scanningRoot
     }
 }
 
@@ -1306,11 +1404,108 @@ public enum JarvisPrompts {
                 ]
             ]
         ],
-        "required": ["actions", "done", "need_screenshot", "escalate_deep"]
+        "required": ["ignore", "actions", "done", "need_screenshot", "escalate_deep"]
     ])
 
     public static var executeBatchJSONSchema: [String: Any] {
         cachedExecuteBatchSchema.dict
+    }
+
+    /// Root `execute_batch` fields in the order the model should write them. Models emit tool arguments in
+    /// schema order, so the tiny `ignore` / `sleep_listening` gate streams BEFORE `actions` (letting open-mic
+    /// and live-speech turns run actions mid-stream) and `say` streams after the actions it may explain.
+    public static let executeBatchPropertyOrder: [String] = [
+        "ignore", "sleep_listening", "actions", "annotate", "say", "done", "need_screenshot", "escalate_deep"
+    ]
+
+    private static let schemaPlaceholder = "__benson_ordered_execute_batch_schema_7f3c__"
+    private static let schemaPlaceholderJSON = "\"\(schemaPlaceholder)\""
+
+    /// Serializes an API request body deterministically (`.sortedKeys`, so prompt caching stays byte-stable)
+    /// EXCEPT for the `execute_batch` schema, whose root properties keep `executeBatchPropertyOrder`.
+    /// `JSONSerialization` would otherwise alphabetize them and put `actions` ahead of `ignore`.
+    public static func encodeRequestBody(_ body: [String: Any]) throws -> Data {
+        var schemas: [[String: Any]] = []
+        let swapped = replacingExecuteBatchSchemas(in: body, found: &schemas)
+        var data = try JSONSerialization.data(withJSONObject: swapped, options: [.withoutEscapingSlashes, .sortedKeys])
+        guard !schemas.isEmpty, let marker = schemaPlaceholderJSON.data(using: .utf8) else { return data }
+        for schema in schemas {
+            guard let range = data.range(of: marker),
+                  let ordered = try? orderedSchemaJSONData(schema) else { break }
+            data.replaceSubrange(range, with: ordered)
+        }
+        return data
+    }
+
+    /// True for a dictionary that is the `execute_batch` input schema (root `properties` with `actions` + `ignore`).
+    private static func isExecuteBatchSchema(_ dict: [String: Any]) -> Bool {
+        guard let props = dict["properties"] as? [String: Any] else { return false }
+        return props["actions"] != nil && props["ignore"] != nil
+    }
+
+    private static func replacingExecuteBatchSchemas(in value: [String: Any], found: inout [[String: Any]]) -> [String: Any] {
+        var out = value
+        // Only tool definitions carry the schema; walk `tools` (and nested `function`) to keep this cheap.
+        guard let tools = value["tools"] as? [[String: Any]] else { return out }
+        out["tools"] = tools.map { tool -> [String: Any] in
+            var t = tool
+            for key in ["input_schema", "parameters"] {
+                if let schema = t[key] as? [String: Any], isExecuteBatchSchema(schema) {
+                    found.append(schema)
+                    t[key] = schemaPlaceholder
+                }
+            }
+            if var fn = t["function"] as? [String: Any],
+               let schema = fn["parameters"] as? [String: Any], isExecuteBatchSchema(schema) {
+                found.append(schema)
+                fn["parameters"] = schemaPlaceholder
+                t["function"] = fn
+            }
+            return t
+        }
+        return out
+    }
+
+    private static func fragmentJSON(_ value: Any) throws -> Data {
+        try JSONSerialization.data(withJSONObject: value, options: [.withoutEscapingSlashes, .sortedKeys, .fragmentsAllowed])
+    }
+
+    /// `{"type":…,"properties":{ordered…},"required":…, …rest sorted}` with every nested value `.sortedKeys`.
+    public static func orderedSchemaJSONData(_ schema: [String: Any]) throws -> Data {
+        func object(_ pairs: [(String, Any)]) throws -> Data {
+            var out = Data("{".utf8)
+            for (i, pair) in pairs.enumerated() {
+                if i > 0 { out.append(Data(",".utf8)) }
+                out.append(try fragmentJSON(pair.0))
+                out.append(Data(":".utf8))
+                if let raw = pair.1 as? Data {
+                    out.append(raw)
+                } else {
+                    out.append(try fragmentJSON(pair.1))
+                }
+            }
+            out.append(Data("}".utf8))
+            return out
+        }
+
+        let props = schema["properties"] as? [String: Any] ?? [:]
+        var propPairs: [(String, Any)] = []
+        for key in executeBatchPropertyOrder {
+            if let v = props[key] { propPairs.append((key, v)) }
+        }
+        for key in props.keys.sorted() where !executeBatchPropertyOrder.contains(key) {
+            if let v = props[key] { propPairs.append((key, v)) }
+        }
+        let propsData = try object(propPairs)
+
+        var rootPairs: [(String, Any)] = []
+        if let t = schema["type"] { rootPairs.append(("type", t)) }
+        rootPairs.append(("properties", propsData))
+        if let r = schema["required"] { rootPairs.append(("required", r)) }
+        for key in schema.keys.sorted() where !["type", "properties", "required"].contains(key) {
+            if let v = schema[key] { rootPairs.append((key, v)) }
+        }
+        return try object(rootPairs)
     }
 
     public static func decodeActionStep(from data: Data) throws -> ActionStep {

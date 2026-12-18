@@ -113,7 +113,7 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
         req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-        req.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes, .sortedKeys])
+        req.httpBody = try JarvisPrompts.encodeRequestBody(body)
 
         let (status, chunkStream) = try await LLMNetworking.streamData(for: req)
         guard (200..<300).contains(status) else {
@@ -123,7 +123,7 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
         }
 
         var sseDecoder = SSELineDecoder()
-        var scanner = StreamingActionScanner()
+        var scanner = StreamingActionScanner(requireAddressedGate: payload.requireAddressedGate)
         var sayScanner = StreamingSayScanner()
         var toolJSONBuffer = ""
         var activeToolBlockIndex: Int? = nil
@@ -256,7 +256,7 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
         req.setValue(payload.apiKey, forHTTPHeaderField: "x-api-key")
         req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes, .sortedKeys])
+        req.httpBody = try JarvisPrompts.encodeRequestBody(body)
 
         let (data, response) = try await session.data(for: req)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0

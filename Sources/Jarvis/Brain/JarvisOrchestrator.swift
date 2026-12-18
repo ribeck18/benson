@@ -313,6 +313,9 @@ public final class JarvisOrchestrator {
 
     private var speculativeDraft: ActiveSpeculativeDraft?
 
+    /// Live-speech loop for the utterance currently being spoken (see the `LiveSpeechSession` extension).
+    private var liveSpeech: LiveSpeechSession?
+
     /// Zero-cost Turn-1 perception bundle (AX + CDP + ScreenVision) pre-captured during brief speech pauses
     /// or IN PARALLEL with Parakeet/OpenAI STT refinement so Turn 1 starts streaming the LLM in ~0 ms!
     private var warmPerceptionTask: Task<PrewarmedPerception?, Never>?
@@ -744,7 +747,7 @@ public final class JarvisOrchestrator {
     }
 
     public func startSpeculativeDraft(_ draftCommand: String, fromOpenSession: Bool) {
-        guard activeTask == nil else { return }
+        guard activeTask == nil, liveSpeech == nil else { return }
         guard liveScrollChain == nil, (CFAbsoluteTimeGetCurrent() - lastLiveScrollEndedAt) >= 0.75 else { return }
         let trimmed = draftCommand.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
@@ -1175,6 +1178,7 @@ public final class JarvisOrchestrator {
         let allowReuse = state.enableShellAndAppleScript
         let cdpPort: Int? = state.enableBrowserCDP ? state.cdpPort : nil
         cancelWarmPerception()
+        noteLivePreOpen(target.displayLabel)
         state.appendLog("Pre-opening while listening: \(target.displayLabel)")
 
         let preTask = Task<ToolExecResult, Never> { @MainActor in
@@ -1259,6 +1263,10 @@ public final class JarvisOrchestrator {
         warmPerceptionTask = nil
         warmPerceptionMeta = nil
 
+        // Live speech loop: the endpoint only stops looping. Adopt in-flight live requests/actions (and their task ID)
+        // so `cancelActiveWork()` doesn't kill them; the pipeline then continues from what already ran.
+        let liveHandoff = adoptLiveSpeechForHandoff(untrustedOrigin: untrustedOrigin)
+
         cancelActiveWork()
         WakeAndSTTManager.shared.cancelPendingCaptureForExternalCommand()
         DarianTTSPlayer.shared.stop()
@@ -1285,7 +1293,7 @@ public final class JarvisOrchestrator {
             allowedWebHosts.formUnion(Self.extractHosts(from: trimmed))
         }
 
-        let taskID = UUID()
+        let taskID = liveHandoff?.taskID ?? UUID()
         activeTaskID = taskID
         activeTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -1304,7 +1312,8 @@ public final class JarvisOrchestrator {
                 matchingDraft: matchingDraft,
                 warmPerceptionTask: pendingWarmPerception,
                 warmPerceptionMeta: pendingWarmMeta,
-                shouldSettleScroll: recentlyScrolled
+                shouldSettleScroll: recentlyScrolled,
+                liveHandoff: liveHandoff
             )
         }
     }
@@ -1512,6 +1521,7 @@ public final class JarvisOrchestrator {
     }
 
     private func cancelActiveWork() {
+        cancelLiveSpeech()
         activeTaskID = UUID()
         activeWaitTask?.cancel()
         activeWaitTask = nil
@@ -1580,13 +1590,45 @@ public final class JarvisOrchestrator {
         warmPerceptionTask: Task<PrewarmedPerception?, Never>? = nil,
         warmPerceptionMeta: WarmPerceptionMeta? = nil,
         shouldSettleScroll: Bool = false,
-        expansionDepth: Int = 0
+        expansionDepth: Int = 0,
+        liveHandoff: LiveSpeechSession? = nil
     ) async {
         let clock = ContinuousClock()
         let start = clock.now
         let state = AppState.shared
         let startedWithErrorReply = (state.phase == .error)
         activeUserCommand = command
+
+        // ── Live speech handoff: actions already ran while the user was talking ──
+        var liveDoneNote: String? = nil
+        if let live = liveHandoff {
+            let outcome = await finishLiveSpeechHandoff(live, finalCommand: command, taskID: taskID)
+            guard isTaskStillCurrent(taskID) else { return }
+            switch outcome {
+            case .nothingRan:
+                break
+            case .completed(let summary):
+                if let d = matchingDraft {
+                    d.bridge.cancel()
+                    d.perceptionTask.cancel()
+                    d.llmTask.cancel()
+                }
+                warmPerceptionTask?.cancel()
+                recordTier0SessionExchange(command: command, summary: summary)
+                state.lastLatencyMs = elapsedMs(since: start, clock: clock)
+                state.liveStatusText = ""
+                state.phase = .sleeping
+                WakeAndSTTManager.shared.resetTranscriptBufferForIdle()
+                SoundCuePlayer.shared.play(.done)
+                if let undoSummary = ActionJournal.shared.finishTask() {
+                    state.showUndoChip(summary: undoSummary, durationSeconds: 4.0)
+                }
+                state.appendLog("Live: finished while you were talking (\(summary.prefix(80)))")
+                return
+            case .continueWith(let note):
+                liveDoneNote = note
+            }
+        }
 
         func cancelDraftIfUnused() {
             if let d = matchingDraft {
@@ -1596,16 +1638,21 @@ public final class JarvisOrchestrator {
             }
         }
 
-        // ── Tier 0: Zero-LLM Instant Local Fast-Path (<35 ms, $0) ──
-        let fastPath = await tryLocalFastPath(
-            command,
-            fromOpenSession: fromOpenSession,
-            untrustedOrigin: untrustedOrigin,
-            expansionDepth: expansionDepth,
-            taskID: taskID,
-            warmPerceptionTask: warmPerceptionTask,
-            warmPerceptionMeta: warmPerceptionMeta
-        )
+        // ── Tier 0: Zero-LLM Instant Local Fast-Path (<35 ms, $0) — skipped after live actions (it would redo them) ──
+        let fastPath: (reply: String?, reusedDesktop: DesktopContextSnapshot?)
+        if liveDoneNote != nil {
+            fastPath = (nil, nil)
+        } else {
+            fastPath = await tryLocalFastPath(
+                command,
+                fromOpenSession: fromOpenSession,
+                untrustedOrigin: untrustedOrigin,
+                expansionDepth: expansionDepth,
+                taskID: taskID,
+                warmPerceptionTask: warmPerceptionTask,
+                warmPerceptionMeta: warmPerceptionMeta
+            )
+        }
         if let localReply = fastPath.reply {
             cancelDraftIfUnused()
             warmPerceptionTask?.cancel()
@@ -1670,11 +1717,13 @@ public final class JarvisOrchestrator {
         let defaultBrowser = SystemToolsEngine.preferredBrowserName()
         let isMultiPartGoal = Self.looksLikeMultiStepGoal(command)
         let priorFrontApp = NSWorkspace.shared.frontmostApplication
-        ActionJournal.shared.beginTask(
-            command: command,
-            priorFrontmostBundleID: priorFrontApp?.bundleIdentifier,
-            priorFrontmostName: priorFrontApp?.localizedName
-        )
+        if liveDoneNote == nil {
+            ActionJournal.shared.beginTask(
+                command: command,
+                priorFrontmostBundleID: priorFrontApp?.bundleIdentifier,
+                priorFrontmostName: priorFrontApp?.localizedName
+            )
+        }
         pendingZoomRequest = nil
         backgroundCDPTabID = nil
         defer {
@@ -1721,7 +1770,7 @@ public final class JarvisOrchestrator {
             return
         }
 
-        var forceScreenshot = preOpenedNote != nil || shouldStartWithVision(command: command) || Self.looksLikeCursorThisCommand(command)
+        var forceScreenshot = preOpenedNote != nil || liveDoneNote != nil || shouldStartWithVision(command: command) || Self.looksLikeCursorThisCommand(command)
         var forceDeep = shouldStartWithDeep(command: command)
         var lastFrame: CapturedFrame?
         var lastClickGlobalPoint: CGPoint?
@@ -2372,6 +2421,7 @@ public final class JarvisOrchestrator {
                 let turnText = Self.composeTurnText(
                     command: turn == 1 ? command : nil,
                     preOpenedNote: turn == 1 ? preOpenedNote : nil,
+                    liveDoneNote: turn == 1 ? liveDoneNote : nil,
                     turn: turn,
                     defaultBrowser: defaultBrowser,
                     desktop: desktop,
@@ -2403,6 +2453,9 @@ public final class JarvisOrchestrator {
                 compactAndPruneSession(maxScreenshots: state.screenshotHistoryTurns)
                 state.sessionTurnCount = sessionMessages.count
 
+                // Open-mic Turn 1 without a triage key: the scanner holds streamed actions until the model's
+                // root `ignore: false` streams (it is written before `actions`), so addressed commands still act mid-stream.
+                let gateOpenMicActions = fromOpenSession && !untrustedOrigin && turn == 1 && !hasDecisionTriage
                 let payload = LLMRequestPayload(
                     systemPrompt: JarvisPrompts.systemPrompt,
                     messages: sessionMessages,
@@ -2410,7 +2463,8 @@ public final class JarvisOrchestrator {
                     modelID: modelID,
                     apiKey: route.apiKey,
                     customBaseURL: route.customBaseURL,
-                    reasoningEffort: effectiveEffort
+                    reasoningEffort: effectiveEffort,
+                    requireAddressedGate: gateOpenMicActions
                 )
 
                 // SSE Streaming Tool-Call Execution: start Action #1 the instant its closing `}` streams in,
@@ -2555,9 +2609,11 @@ public final class JarvisOrchestrator {
                         return
                     }
                 } else {
-                    let allowMidStreamExec = (!fromOpenSession || untrustedOrigin || turn >= 2 || hasDecisionTriage)
+                    // Live `say` text stays held on ungated open-mic Turn 1 (it may stream before `ignore` resolves);
+                    // streamed actions always execute because the scanner gates them on `ignore: false`.
+                    let allowLiveSay = !gateOpenMicActions
                     let sayGate = LiveSayStreamGate(
-                        initiallyAllowed: allowMidStreamExec && !Self.looksLikeAnnotateCommand(command)
+                        initiallyAllowed: allowLiveSay && !Self.looksLikeAnnotateCommand(command)
                     )
                     do {
                         llmResult = try await route.client.executePlanStreaming(
@@ -2566,7 +2622,6 @@ public final class JarvisOrchestrator {
                                 if step.op != "annotate" && step.op != "draw" {
                                     sayGate.block()
                                 }
-                                guard allowMidStreamExec else { return }
                                 streamRunner.yield(step)
                             },
                             onSayDelta: { delta in
@@ -4251,7 +4306,7 @@ public final class JarvisOrchestrator {
     /// - Streamed actions are yielded synchronously inside the SSE loop (never racing with post-stream `executeBatch`).
     /// - `cancelAndStop()` immediately halts queued actions on Stop/error (never firing zombie clicks after `.sleeping`).
     @MainActor
-    private final class LiveStreamBatchRunner {
+    fileprivate final class LiveStreamBatchRunner {
         private unowned let orchestrator: JarvisOrchestrator
         private let taskID: UUID
         private let frame: CapturedFrame?
@@ -4269,6 +4324,10 @@ public final class JarvisOrchestrator {
         private(set) var hitSecureInput = false
         private(set) var roiUnchanged = false
         private(set) var lastClickPoint: CGPoint?
+        /// Fires once per received action after it finished, was skipped, or halted the runner (live-speech loop).
+        var onStepSettled: (() -> Void)?
+        /// True once the runner stopped executing (safety confirmation needed, secure input, Stop).
+        var isHalted: Bool { haltedForPostStream }
 
         init(
             orchestrator: JarvisOrchestrator,
@@ -4326,6 +4385,7 @@ public final class JarvisOrchestrator {
             var lastClickPreWindowFrame: CGRect? = nil
 
             for await action in stream {
+                defer { onStepSettled?() }
                 guard !haltedForPostStream, !Task.isCancelled, orchestrator.isTaskStillCurrent(taskID) else {
                     break
                 }
@@ -6619,6 +6679,7 @@ public final class JarvisOrchestrator {
     private nonisolated static func composeTurnText(
         command: String?,
         preOpenedNote: String?,
+        liveDoneNote: String? = nil,
         turn: Int,
         defaultBrowser: String,
         desktop: DesktopContextSnapshot,
@@ -6645,6 +6706,9 @@ public final class JarvisOrchestrator {
         }
         if let preOpenedNote {
             parts.append("ALREADY PRE-OPENED WHILE USER WAS SPEAKING: \(preOpenedNote) — IT IS ALREADY OPEN & FOCUSED ON SCREEN. DO NOT call open_url or open_app for it again; act directly on the visible page/app!")
+        }
+        if let liveDoneNote, !liveDoneNote.isEmpty {
+            parts.append(liveDoneNote)
         }
 
         let nonce = String(UUID().uuidString.prefix(8)).lowercased()
@@ -7466,5 +7530,584 @@ public final class JarvisOrchestrator {
         case "arc": return "Arc"
         default: return raw
         }
+    }
+}
+
+// MARK: - Live Speech Loop (act while the user is still talking)
+//
+// While an utterance is being captured, a short request goes out every ~250–300 ms with the newest transcript and
+// the newest screen frame. Every action streamed back runs the moment it closes (serially, across requests) and is
+// fed into every later request as "already done". The endpoint (silence) only STOPS LOOPING: in-flight requests and
+// running actions are adopted by the final turn, which continues from what already happened instead of starting over.
+
+extension JarvisOrchestrator {
+    @MainActor
+    fileprivate final class LiveSpeechSession {
+        struct LedgerEntry {
+            let step: ActionStep
+            let tick: Int
+            let indexInTick: Int
+        }
+
+        let taskID = UUID()
+        let fromOpenSession: Bool
+        let priorFrontBundleID: String?
+        let priorFrontName: String?
+        var planner = LiveSpeechPlanner()
+        var transcript = ""
+        /// Endpoint reached: stop launching requests (in-flight ones keep working).
+        var ended = false
+        /// A live action needed confirmation / hit secure input: the final turn takes it from here.
+        var blocked = false
+        var cancelled = false
+        var inFlight: [Int: Task<Void, Never>] = [:]
+        var runners: [Int: LiveStreamBatchRunner] = [:]
+        var yieldedByTick: [Int: Int] = [:]
+        var settledByTick: [Int: Int] = [:]
+        var ledger: [LedgerEntry] = []
+        /// Local mid-speech pre-opens (no LLM), shown to later live requests so they don't reopen the same thing.
+        var locallyDone: [String] = []
+        var wakeTask: Task<Void, Never>?
+        var lastCompleted: (tick: Int, transcript: String, done: Bool)?
+        var journalStarted = false
+        var holdingHighFPS = false
+
+        init(fromOpenSession: Bool) {
+            self.fromOpenSession = fromOpenSession
+            let front = NSWorkspace.shared.frontmostApplication
+            self.priorFrontBundleID = front?.bundleIdentifier
+            self.priorFrontName = front?.localizedName
+        }
+
+        /// A live action was accepted but hasn't finished running yet (next frame wouldn't show its effect).
+        var executorBusy: Bool {
+            for (tick, yielded) in yieldedByTick where yielded > (settledByTick[tick] ?? 0) {
+                if let runner = runners[tick], runner.isHalted { continue }
+                return true
+            }
+            return false
+        }
+
+        var ownerStillStreaming: Bool {
+            guard let owner = planner.ownerTick else { return false }
+            return inFlight[owner] != nil
+        }
+
+        private func isExecuted(_ entry: LedgerEntry) -> Bool {
+            guard let runner = runners[entry.tick] else { return false }
+            return entry.indexInTick < runner.executedCount
+        }
+
+        var executedActionCount: Int {
+            ledger.filter { isExecuted($0) }.count
+        }
+
+        /// Executed live actions (with results) in execution order.
+        func executedDescriptions(includeLocal: Bool) -> [String] {
+            var out = includeLocal ? locallyDone : []
+            for entry in ledger where isExecuted(entry) {
+                let results = runners[entry.tick]?.results ?? []
+                let result = entry.indexInTick < results.count ? results[entry.indexInTick] : nil
+                out.append(LiveSpeechPlanner.describe(entry.step, result: result))
+            }
+            return out
+        }
+
+        func recordCompletion(tick: Int, transcript: String, plan: ModelPlanResponse) {
+            if let last = lastCompleted, last.tick > tick { return }
+            lastCompleted = (tick, LiveSpeechPlanner.normalize(transcript), plan.done && !plan.ignore)
+        }
+    }
+
+    fileprivate enum LiveHandoffOutcome {
+        /// No live action ran: run the normal pipeline untouched.
+        case nothingRan
+        /// The newest live request already covered the final words and reported done.
+        case completed(summary: String)
+        /// Continue the job in the normal loop, telling Turn 1 what already happened.
+        case continueWith(note: String)
+    }
+
+    fileprivate struct LivePerceptionInputs: Sendable {
+        let command: String
+        let enableCDP: Bool
+        let cdpPort: Int
+        let preferWindowCrop: Bool
+        let privacyEnabled: Bool
+        let excludedApps: Set<String>
+        let defaultBrowser: String
+        let cursorPt: CGPoint
+        let frontName: String
+        let frontPID: pid_t
+        let isMultiMonitor: Bool
+        let isBrowserFront: Bool
+        let retinaCenter: CGPoint?
+        let shotMaxWidth: Int
+        let shellAllowed: Bool
+        let backgroundMode: Bool
+        let memorySnippet: String?
+    }
+
+    fileprivate struct LivePerception: Sendable {
+        let desktop: DesktopContextSnapshot
+        let frame: CapturedFrame?
+        let imageBase64: String?
+        let turnText: String
+    }
+
+    // MARK: Entry points (WakeAndSTTManager)
+
+    /// New words arrived while an utterance is being captured.
+    public func liveSpeechPartial(_ text: String, fromOpenSession: Bool) {
+        let state = AppState.shared
+        guard state.enableLiveSpeechLoop else { return }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        // A running task turns new speech into steering; live dictation / live scroll already act on partials.
+        guard activeTask == nil,
+              liveScrollChain == nil,
+              !isLiveDictationActive,
+              (CFAbsoluteTimeGetCurrent() - lastLiveScrollEndedAt) >= 0.75 else { return }
+        // Voice ID must verify the whole clip before Benson may act.
+        if state.useSpeakerVerification && SpeakerVerifierController.shared.isReadyForVerification { return }
+        if fromOpenSession && WakeAndSTTManager.looksLikeThirdPersonOrHypothetical(trimmed) { return }
+        guard resolveProviderRoute() != nil else { return }
+
+        let session: LiveSpeechSession
+        if let existing = liveSpeech, !existing.ended, !existing.cancelled {
+            session = existing
+        } else {
+            if let stale = liveSpeech {
+                // Previous utterance ended but was never dispatched (dropped as noise): let its work finish, stop tracking.
+                releaseLiveSpeech(stale, cancelInFlight: false)
+            }
+            session = LiveSpeechSession(fromOpenSession: fromOpenSession)
+            liveSpeech = session
+            activeTaskID = session.taskID
+            cancelSpeculativeDraft()
+            // Keep the screen ring at 12 FPS while talking so every request gets a frame <= ~85 ms old.
+            ScreenVisionEngine.shared.beginLiveHighFPSHold()
+            session.holdingHighFPS = true
+        }
+        session.transcript = trimmed
+        kickLiveSpeech(session)
+    }
+
+    /// The utterance hit its endpoint: stop looping (but keep working).
+    public func liveSpeechEnded() {
+        guard let s = liveSpeech, !s.ended else { return }
+        s.ended = true
+        s.wakeTask?.cancel()
+        s.wakeTask = nil
+        if s.planner.ticksLaunched == 0 {
+            releaseLiveSpeech(s, cancelInFlight: true)
+        }
+    }
+
+    /// Mid-speech local pre-open (no LLM) — tell later live requests it is already happening.
+    fileprivate func noteLivePreOpen(_ label: String) {
+        guard let s = liveSpeech, !s.ended else { return }
+        s.locallyDone.append("open \(label) (opened locally while listening)")
+    }
+
+    fileprivate func cancelLiveSpeech() {
+        guard let s = liveSpeech else { return }
+        releaseLiveSpeech(s, cancelInFlight: true)
+    }
+
+    fileprivate func releaseLiveSpeech(_ s: LiveSpeechSession, cancelInFlight: Bool) {
+        if liveSpeech === s { liveSpeech = nil }
+        s.wakeTask?.cancel()
+        s.wakeTask = nil
+        if cancelInFlight {
+            s.cancelled = true
+            for task in s.inFlight.values { task.cancel() }
+            s.inFlight.removeAll()
+            let runners = Array(s.runners.values)
+            Task { @MainActor in
+                for runner in runners { await runner.cancelAndStop() }
+            }
+        }
+        if s.holdingHighFPS {
+            s.holdingHighFPS = false
+            ScreenVisionEngine.shared.endLiveHighFPSHold()
+        }
+    }
+
+    // MARK: Loop
+
+    fileprivate func kickLiveSpeech(_ s: LiveSpeechSession) {
+        guard !s.cancelled else { return }
+        let decision = s.planner.launchDecision(
+            now: CFAbsoluteTimeGetCurrent(),
+            transcript: s.transcript,
+            inFlight: s.inFlight.count,
+            executorBusy: s.executorBusy,
+            ownerStillStreaming: s.ownerStillStreaming,
+            ended: s.ended,
+            blocked: s.blocked
+        )
+        switch decision {
+        case .idle:
+            return
+        case .wait(let seconds):
+            guard s.wakeTask == nil else { return }
+            let ns = UInt64(max(0, seconds) * 1_000_000_000)
+            s.wakeTask = Task { @MainActor [weak self, weak s] in
+                try? await Task.sleep(nanoseconds: ns)
+                guard !Task.isCancelled, let self, let s else { return }
+                s.wakeTask = nil
+                self.kickLiveSpeech(s)
+            }
+        case .launchNow:
+            s.wakeTask?.cancel()
+            s.wakeTask = nil
+            launchLiveTick(s)
+        }
+    }
+
+    fileprivate func launchLiveTick(_ s: LiveSpeechSession) {
+        guard let route = resolveProviderRoute() else {
+            s.blocked = true
+            return
+        }
+        let state = AppState.shared
+        let transcript = s.transcript
+        let tick = s.planner.recordLaunch(now: CFAbsoluteTimeGetCurrent(), transcript: transcript)
+        let header = LiveSpeechPlanner.liveTurnHeader(
+            executed: s.executedDescriptions(includeLocal: true),
+            fromOpenSession: s.fromOpenSession
+        )
+
+        let preferWindowCrop = state.preferActiveWindowCrop
+        let privacyEnabled = state.enablePrivacyShield
+        let cursorPt = InputInjector.shared.currentMouseLocation()
+        let frontApp = NSWorkspace.shared.frontmostApplication
+        let frontName = frontApp?.localizedName ?? "Desktop"
+        let retinaCenter: CGPoint? = (!preferWindowCrop && Self.looksLikeCursorThisCommand(transcript)) ? cursorPt : nil
+        let inputs = LivePerceptionInputs(
+            command: transcript,
+            enableCDP: state.enableBrowserCDP,
+            cdpPort: state.cdpPort,
+            preferWindowCrop: preferWindowCrop,
+            privacyEnabled: privacyEnabled,
+            excludedApps: privacyEnabled ? state.excludedAppNameSet() : Set<String>(),
+            defaultBrowser: SystemToolsEngine.preferredBrowserName(),
+            cursorPt: cursorPt,
+            frontName: frontName,
+            frontPID: frontApp?.processIdentifier ?? 0,
+            isMultiMonitor: NSScreen.screens.count > 1,
+            isBrowserFront: Self.browserAppNames.contains(frontName.lowercased()),
+            retinaCenter: retinaCenter,
+            shotMaxWidth: Self.recommendedScreenshotMaxWidth(
+                command: transcript,
+                frontmostAppName: frontName,
+                isRetryOrRecovery: false,
+                hasRetinaCrop: retinaCenter != nil,
+                isWindowCrop: preferWindowCrop
+            ),
+            shellAllowed: state.enableShellAndAppleScript,
+            backgroundMode: state.backgroundModeEnabled,
+            memorySnippet: JarvisMemoryStore.shared.loadPromptSnippet()
+        )
+        let rawMessages = sessionMessages
+        let messagesSnapshot: [ConversationMessage] = {
+            if let lastCall = lastLLMCallAt,
+               Date().timeIntervalSince(lastCall) > route.cacheTTLSeconds,
+               rawMessages.contains(where: \.hasImage) {
+                return Self.pruneExpiredTaskImages(in: rawMessages)
+            }
+            return rawMessages
+        }()
+        let maxShots = state.screenshotHistoryTurns
+        let gateOnAddressed = s.fromOpenSession
+        let sentAt = CFAbsoluteTimeGetCurrent()
+        let (stream, continuation) = AsyncStream<ActionStep>.makeStream()
+
+        s.inFlight[tick] = Task { @MainActor [weak self] in
+            defer { continuation.finish() }
+            guard let self else { return }
+            let perception = await Self.captureLivePerception(inputs)
+            guard !Task.isCancelled, !s.cancelled, self.isTaskStillCurrent(s.taskID), let perception else {
+                s.inFlight[tick] = nil
+                self.kickLiveSpeech(s)
+                return
+            }
+
+            var messages = messagesSnapshot
+            let hasImage = perception.imageBase64 != nil
+            messages.append(ConversationMessage(
+                role: .user,
+                text: header + "\n\n" + perception.turnText,
+                imageJPEG: nil,
+                imageBase64: perception.imageBase64,
+                imageWidth: hasImage ? perception.frame.map { Int($0.encodedSize.width) } : nil,
+                imageHeight: hasImage ? perception.frame.map { Int($0.encodedSize.height) } : nil
+            ))
+            messages = Self.pruneAndCompact(messages: messages, maxScreenshots: maxShots)
+            let tier: ModelTier = perception.frame != nil ? .vision : .fast
+            let payload = LLMRequestPayload(
+                systemPrompt: JarvisPrompts.systemPrompt,
+                messages: messages,
+                tier: tier,
+                modelID: route.modelID(for: tier),
+                apiKey: route.apiKey,
+                customBaseURL: route.customBaseURL,
+                reasoningEffort: .lowest,
+                requireAddressedGate: gateOnAddressed,
+                allowPersistentSession: false
+            )
+
+            let frame = perception.frame
+            let desktop = perception.desktop
+            let consumer = Task { @MainActor [weak self] in
+                for await step in stream {
+                    guard let self else { return }
+                    let keepGoing = await self.offerLiveStep(
+                        step,
+                        tick: tick,
+                        frame: frame,
+                        desktop: desktop,
+                        session: s,
+                        sentAt: sentAt
+                    )
+                    if !keepGoing { return }
+                }
+            }
+
+            let result = try? await route.client.executePlanStreaming(payload, onActionReady: { step in
+                _ = continuation.yield(step)
+            })
+            continuation.finish()
+            await consumer.value
+            s.inFlight[tick] = nil
+
+            if let result {
+                self.lastLLMCallAt = Date()
+                if let usage = result.usage {
+                    AppState.shared.recordUsage(
+                        inputTokens: usage.inputTokens,
+                        cachedReadTokens: usage.cachedReadTokens,
+                        outputTokens: usage.outputTokens,
+                        estimatedUSD: usage.estimatedUSD
+                    )
+                }
+                s.recordCompletion(tick: tick, transcript: transcript, plan: result.plan)
+                AppState.shared.appendLog("Live tick \(tick) (\(result.latencyMs)ms, \(result.plan.actions.count) action(s)\(result.plan.ignore ? ", ignored" : "")): \"\(transcript.suffix(60))\"")
+            }
+            self.kickLiveSpeech(s)
+        }
+    }
+
+    /// Decide whether a streamed live action runs, and run it (serially after any earlier live actions).
+    /// Returns false to stop consuming this request's stream.
+    fileprivate func offerLiveStep(
+        _ step: ActionStep,
+        tick: Int,
+        frame: CapturedFrame?,
+        desktop: DesktopContextSnapshot,
+        session s: LiveSpeechSession,
+        sentAt: CFAbsoluteTime
+    ) async -> Bool {
+        guard !s.cancelled, !s.blocked, isTaskStillCurrent(s.taskID) else { return false }
+        if step.op == "annotate" || step.op == "draw" { return true }
+        guard LiveSpeechPlanner.isLiveSafe(step) else {
+            AppState.shared.appendLog("Live tick \(tick): holding \(step.op) until you finish speaking")
+            return false
+        }
+        guard case .accepted(let previousOwner) = s.planner.accept(tick: tick) else { return false }
+
+        // Count it as pending BEFORE any await so no new request launches until it has run.
+        let index = s.yieldedByTick[tick] ?? 0
+        s.yieldedByTick[tick] = index + 1
+        s.ledger.append(LiveSpeechSession.LedgerEntry(step: step, tick: tick, indexInTick: index))
+
+        if !s.journalStarted {
+            s.journalStarted = true
+            ActionJournal.shared.beginTask(
+                command: s.transcript,
+                priorFrontmostBundleID: s.priorFrontBundleID,
+                priorFrontmostName: s.priorFrontName
+            )
+            if AccessibilityEngine.shared.isTrusted(prompt: false) {
+                InputInjector.shared.startHardwareMonitor()
+            }
+            cancelSpeculativeDraft()
+            cancelWarmPerception()
+            if s.fromOpenSession {
+                dismissStaleNonErrorReplyIfNeeded(wasErrorPhase: false)
+            } else {
+                AppState.shared.dismissReply()
+            }
+        }
+        let ms = Int((CFAbsoluteTimeGetCurrent() - sentAt) * 1000.0)
+        AppState.shared.appendLog("Live tick \(tick) +\(ms)ms (still talking): \(LiveSpeechPlanner.describe(step, result: nil))")
+
+        // Ownership moved to this request: the previous request's runner must finish its queued actions first.
+        if let prev = previousOwner, let prevRunner = s.runners[prev] {
+            await prevRunner.finish()
+        }
+        guard !s.cancelled, isTaskStillCurrent(s.taskID) else {
+            s.settledByTick[tick] = (s.settledByTick[tick] ?? 0) + 1
+            return false
+        }
+
+        let runner: LiveStreamBatchRunner
+        if let existing = s.runners[tick] {
+            runner = existing
+        } else {
+            runner = LiveStreamBatchRunner(
+                orchestrator: self,
+                taskID: s.taskID,
+                frame: frame,
+                initialFrontmostApp: desktop.appName,
+                initialFrontmostBundleID: desktop.bundleID
+            )
+            runner.onStepSettled = { [weak self, weak s] in
+                guard let self, let s else { return }
+                self.liveStepSettled(tick: tick, session: s)
+            }
+            s.runners[tick] = runner
+        }
+        runner.yield(step)
+        return true
+    }
+
+    fileprivate func liveStepSettled(tick: Int, session s: LiveSpeechSession) {
+        s.settledByTick[tick] = (s.settledByTick[tick] ?? 0) + 1
+        if let runner = s.runners[tick], runner.isHalted {
+            s.blocked = true
+        }
+        let state = AppState.shared
+        if !s.cancelled, !s.executorBusy, state.phase == .acting {
+            if !s.ended {
+                // Back to the Listening orb between live actions while the user keeps talking.
+                state.phase = .listening
+                state.liveStatusText = ""
+                StatusPillController.shared.syncNow(appState: state)
+            } else if activeTask == nil {
+                // Endpoint passed and the final turn hasn't started yet (STT refine): show Thinking, not a stuck Acting.
+                state.phase = .thinking
+                StatusPillController.shared.syncNow(appState: state)
+            }
+        }
+        kickLiveSpeech(s)
+    }
+
+    // MARK: Handoff to the final turn
+
+    /// Called from `handleUserCommand` BEFORE `cancelActiveWork()`: take the ended live session so its in-flight
+    /// work survives; any other live session (typed command mid-speech, untrusted follow-up) is cancelled.
+    fileprivate func adoptLiveSpeechForHandoff(untrustedOrigin: Bool) -> LiveSpeechSession? {
+        guard let s = liveSpeech else { return nil }
+        guard !untrustedOrigin, s.ended, !s.cancelled, s.planner.ticksLaunched > 0 else {
+            releaseLiveSpeech(s, cancelInFlight: true)
+            return nil
+        }
+        liveSpeech = nil
+        return s
+    }
+
+    fileprivate func finishLiveSpeechHandoff(
+        _ s: LiveSpeechSession,
+        finalCommand: String,
+        taskID: UUID
+    ) async -> LiveHandoffOutcome {
+        // Let in-flight live requests finish streaming and their actions finish running (bounded).
+        let deadline = CFAbsoluteTimeGetCurrent() + 3.0
+        while (!s.inFlight.isEmpty || s.executorBusy)
+                && CFAbsoluteTimeGetCurrent() < deadline
+                && isTaskStillCurrent(taskID) {
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        guard isTaskStillCurrent(taskID) else {
+            // Stopped / superseded while waiting: cancel live requests outright.
+            releaseLiveSpeech(s, cancelInFlight: true)
+            return .nothingRan
+        }
+        for task in s.inFlight.values { task.cancel() }
+        for runner in s.runners.values { await runner.finish() }
+        releaseLiveSpeech(s, cancelInFlight: false)
+        guard isTaskStillCurrent(taskID), s.executedActionCount > 0 else { return .nothingRan }
+
+        let executed = s.executedDescriptions(includeLocal: false)
+        if !s.blocked,
+           let last = s.lastCompleted,
+           last.done,
+           last.tick == s.planner.ticksLaunched - 1,
+           last.transcript == LiveSpeechPlanner.normalize(finalCommand) {
+            return .completed(summary: executed.joined(separator: "; "))
+        }
+        return .continueWith(note: LiveSpeechPlanner.handoffNote(executed: executed) ?? "")
+    }
+
+    // MARK: Perception (newest frame + AX + CDP), mirrors the speculative-draft capture
+
+    fileprivate nonisolated static func captureLivePerception(_ i: LivePerceptionInputs) async -> LivePerception? {
+        let needsWinHint = i.preferWindowCrop || i.retinaCenter != nil || i.isMultiMonitor || (i.enableCDP && i.isBrowserFront)
+        let winHint = needsWinHint ? await focusedWindowHintOffMain(for: i.frontPID) : nil
+        if Task.isCancelled { return nil }
+
+        async let desktopTask = captureAXOffMain(
+            maxElements: 64,
+            excludedAppNames: i.excludedApps,
+            privacyShieldEnabled: i.privacyEnabled
+        )
+        async let cdpTask = fetchCDPIfEnabled(
+            i.enableCDP,
+            port: i.cdpPort,
+            frontmostAppName: i.frontName,
+            preferredWindowTitle: winHint?.title
+        )
+        async let frameTask: CapturedFrame? = captureFrameIfNeeded(
+            true,
+            preferActiveWindow: i.preferWindowCrop,
+            frontmostPID: i.frontPID,
+            preferredWindowFrame: winHint?.frame,
+            preferredWindowTitle: winHint?.title,
+            cursorGlobalPoint: i.cursorPt,
+            retryClickGlobalPoint: nil,
+            retinaCropCenter: i.retinaCenter,
+            privacyShieldEnabled: i.privacyEnabled,
+            excludedAppNames: i.excludedApps,
+            secureFieldGlobalRects: [],
+            maxWidth: i.shotMaxWidth
+        )
+
+        let desktop = await desktopTask
+        let cdpInfo = await cdpTask
+        var frame = await frameTask
+        if Task.isCancelled { return nil }
+
+        if let existing = frame, i.privacyEnabled, !desktop.secureFieldRects.isEmpty {
+            frame = await applyMasksOffMain(
+                to: existing,
+                secureFieldGlobalRects: desktop.secureFieldRects,
+                retryClickGlobalPoint: nil
+            )
+        }
+        if Task.isCancelled { return nil }
+
+        let imageBase64 = await encodeBase64OffMain(frame?.jpegData)
+        let turnText = composeTurnText(
+            command: i.command,
+            preOpenedNote: nil,
+            turn: 1,
+            defaultBrowser: i.defaultBrowser,
+            desktop: desktop,
+            cdpSummary: cdpInfo,
+            frame: frame,
+            frameAttached: imageBase64 != nil,
+            cursorGlobal: i.cursorPt,
+            previousResults: [],
+            liveSteering: [],
+            unchangedStreak: 0,
+            repetitionHint: nil,
+            shellAllowed: i.shellAllowed,
+            backgroundMode: i.backgroundMode,
+            privacyEnabled: i.privacyEnabled,
+            memorySnippet: i.memorySnippet
+        )
+        return LivePerception(desktop: desktop, frame: frame, imageBase64: imageBase64, turnText: turnText)
     }
 }

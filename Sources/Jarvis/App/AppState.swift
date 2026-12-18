@@ -588,6 +588,11 @@ public final class AppState: ObservableObject {
     @Published public var hasCompletedOnboarding: Bool {
         didSet { UserDefaults.standard.set(hasCompletedOnboarding, forKey: "jarvis.hasCompletedOnboarding") }
     }
+    /// Live speech loop: act WHILE the user is talking (a request every ~250–300 ms with the newest frame;
+    /// streamed actions run immediately). Default ON; costs more requests per command.
+    @Published public var enableLiveSpeechLoop: Bool {
+        didSet { UserDefaults.standard.set(enableLiveSpeechLoop, forKey: "jarvis.enableLiveSpeechLoop") }
+    }
     /// Opt-in speculative buffered LLM stream overlapped with open-mic triage (default OFF).
     @Published public var useSpeculativeTriageOverlap: Bool {
         didSet { UserDefaults.standard.set(useSpeculativeTriageOverlap, forKey: "jarvis.useSpeculativeTriageOverlap") }
@@ -713,6 +718,7 @@ public final class AppState: ObservableObject {
         self.hasCompletedOnboarding = defaults.object(forKey: "jarvis.hasCompletedOnboarding") as? Bool ?? false
         self.useDeepEscalation = defaults.object(forKey: "jarvis.useDeepEscalation") as? Bool ?? false
         self.useSpeculativeTriageOverlap = defaults.object(forKey: "jarvis.useSpeculativeTriageOverlap") as? Bool ?? false
+        self.enableLiveSpeechLoop = defaults.object(forKey: "jarvis.enableLiveSpeechLoop") as? Bool ?? true
         self.useOpenAIFastMode = defaults.object(forKey: "jarvis.useOpenAIFastMode") as? Bool ?? false
         self.useOpenAIWebSocket = defaults.object(forKey: "jarvis.useOpenAIWebSocket") as? Bool ?? false
         self.useSpeakerVerification = defaults.object(forKey: "jarvis.useSpeakerVerification") as? Bool ?? false
