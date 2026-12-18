@@ -503,6 +503,10 @@ public final class AppState: ObservableObject {
     @Published public var smartTurnStatusNote: String = ""
     @Published public var isSpeakerModelInstalled: Bool = false
     @Published public var isSpeakerEnrolled: Bool = false
+    /// Voice profiles are stored per microphone; true when the current default input has one.
+    @Published public var isSpeakerEnrolledForCurrentMic: Bool = false {
+        didSet { refreshAlwaysListeningActive() }
+    }
     @Published public var isSpeakerDownloading: Bool = false
     @Published public var speakerStatusNote: String = ""
     @Published public var speakerEnrollProgress: Int = 0
@@ -605,22 +609,50 @@ public final class AppState: ObservableObject {
     @Published public var alwaysListeningEnabled: Bool {
         didSet {
             UserDefaults.standard.set(alwaysListeningEnabled, forKey: "jarvis.alwaysListening")
-            if alwaysListeningEnabled {
-                useSpeakerVerification = true
-                isSessionAwake = true
-            } else if oldValue {
-                // Turning the mode off must actually close the always-on open mic (back to wake-word only).
-                WakeAndSTTManager.shared.alwaysListeningDidTurnOff()
-            }
+            if alwaysListeningEnabled { useSpeakerVerification = true }
+            refreshAlwaysListeningActive()
+            if alwaysListeningActive { isSessionAwake = true }
         }
     }
-    /// Always Listening is only allowed with an enrolled voice and a Gemini Decision or Jev key.
+    /// `alwaysListeningEnabled` is the saved preference; this is whether the mode is in effect right now. It pauses
+    /// (wake word only) while the decision key, Voice ID, or a voice profile for the current mic is missing.
+    /// Once the requirement is back, the next wake word resumes always-on listening.
+    @Published public private(set) var alwaysListeningActive: Bool = false
+
+    private func refreshAlwaysListeningActive() {
+        let active = alwaysListeningEnabled && useSpeakerVerification && Self.canEnableAlwaysListening(
+            hasDecisionKey: hasGeminiDecisionKey || hasJevKey,
+            isSpeakerEnrolled: isSpeakerEnrolledForCurrentMic
+        )
+        guard active != alwaysListeningActive else { return }
+        alwaysListeningActive = active
+        if !active {
+            // Turning the mode off or pausing it must actually close the always-on open mic (back to wake-word only).
+            WakeAndSTTManager.shared.alwaysListeningDidTurnOff()
+        }
+    }
+
+    /// Re-reads Voice ID enrollment for the current default microphone.
+    public func refreshSpeakerEnrollment() {
+        let verifier = SpeakerVerifierController.shared
+        let mic = SpeakerVerifierController.currentDefaultInputDeviceUID()
+        isSpeakerEnrolled = verifier.isEnrolled
+        isSpeakerEnrolledForCurrentMic = verifier.isEnrolled(deviceID: mic)
+        speakerEnrollProgress = isSpeakerEnrolledForCurrentMic
+            ? SpeakerVerifierController.requiredEnrollmentPhrases
+            : verifier.pendingEnrollmentCount(deviceID: mic)
+    }
+
+    /// Always Listening is only allowed with a voice enrolled on the current mic and a Gemini Decision or Jev key.
     public nonisolated static func canEnableAlwaysListening(hasDecisionKey: Bool, isSpeakerEnrolled: Bool) -> Bool {
         hasDecisionKey && isSpeakerEnrolled && SpeakerVerifierController.isSupportedOnThisOS
     }
     /// Opt-in on-device CoreML `wespeaker_v2` speaker verification (macOS 15+, default OFF).
     @Published public var useSpeakerVerification: Bool {
-        didSet { UserDefaults.standard.set(useSpeakerVerification, forKey: "jarvis.useSpeakerVerification") }
+        didSet {
+            UserDefaults.standard.set(useSpeakerVerification, forKey: "jarvis.useSpeakerVerification")
+            refreshAlwaysListeningActive()
+        }
     }
     /// Opt-in on-device CoreML `LocalVQE` acoustic echo cancellation via Core Audio Process Tap (macOS 14.2+, default OFF).
     @Published public var useSpeechEnhancement: Bool {
@@ -687,8 +719,12 @@ public final class AppState: ObservableObject {
     @Published public var hasOpenAIKey: Bool = false
     @Published public var hasAnthropicKey: Bool = false
     @Published public var hasCustomKey: Bool = false
-    @Published public var hasJevKey: Bool = false
-    @Published public var hasGeminiDecisionKey: Bool = false
+    @Published public var hasJevKey: Bool = false {
+        didSet { refreshAlwaysListeningActive() }
+    }
+    @Published public var hasGeminiDecisionKey: Bool = false {
+        didSet { refreshAlwaysListeningActive() }
+    }
     @Published public var hasGroqKey: Bool = false
 
     private var replyHideTask: Task<Void, Never>?
@@ -734,9 +770,7 @@ public final class AppState: ObservableObject {
         self.useOpenAIFastMode = defaults.object(forKey: "jarvis.useOpenAIFastMode") as? Bool ?? false
         self.useOpenAIWebSocket = defaults.object(forKey: "jarvis.useOpenAIWebSocket") as? Bool ?? false
         self.useSpeakerVerification = defaults.object(forKey: "jarvis.useSpeakerVerification") as? Bool ?? false
-        let savedAlwaysListening = defaults.object(forKey: "jarvis.alwaysListening") as? Bool ?? false
-        self.alwaysListeningEnabled = savedAlwaysListening
-        self.isSessionAwake = savedAlwaysListening
+        self.alwaysListeningEnabled = defaults.object(forKey: "jarvis.alwaysListening") as? Bool ?? false
         self.useSpeechEnhancement = defaults.object(forKey: "jarvis.useSpeechEnhancement") as? Bool ?? false
         self.pushToTalkTrigger = PushToTalkTrigger(rawValue: defaults.string(forKey: "jarvis.pushToTalkTrigger") ?? "") ?? .off
         self.pushToTalkMode = PushToTalkMode(rawValue: defaults.string(forKey: "jarvis.pushToTalkMode") ?? "") ?? .command
@@ -773,7 +807,9 @@ public final class AppState: ObservableObject {
         self.isSileroVADInstalled = SileroVADController.isModelCachedOnDisk()
         self.isSmartTurnInstalled = SmartTurnController.isModelCachedOnDisk()
         self.isSpeakerModelInstalled = SpeakerVerifierController.isModelCachedOnDisk()
-        self.isSpeakerEnrolled = SpeakerVerifierController.shared.isEnrolled
+        refreshSpeakerEnrollment()
+        // Launch straight into always-on listening only when every requirement is still met
+        self.isSessionAwake = alwaysListeningActive
         self.isEnhancerModelInstalled = SpeechEnhancerController.isModelCachedOnDisk()
         if let raw = defaults.data(forKey: Self.monthlyUsageKey),
            let decoded = try? JSONDecoder().decode([DailyUsageBucket].self, from: raw) {

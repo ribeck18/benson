@@ -99,10 +99,7 @@ public struct SettingsView: View {
             appState.isSileroVADInstalled = SileroVADController.isModelCachedOnDisk()
             appState.isSmartTurnInstalled = SmartTurnController.isModelCachedOnDisk()
             appState.isSpeakerModelInstalled = SpeakerVerifierController.isModelCachedOnDisk()
-            appState.isSpeakerEnrolled = SpeakerVerifierController.shared.isEnrolled
-            appState.speakerEnrollProgress = SpeakerVerifierController.shared.isEnrolled
-                ? SpeakerVerifierController.requiredEnrollmentPhrases
-                : SpeakerVerifierController.shared.pendingEnrollmentCount(deviceID: SpeakerVerifierController.currentDefaultInputDeviceUID())
+            appState.refreshSpeakerEnrollment()
             appState.isEnhancerModelInstalled = SpeechEnhancerController.isModelCachedOnDisk()
             ParakeetLocalSTT.shared.refreshInstallState()
             appState.refreshMemoryUsage()
@@ -1586,8 +1583,10 @@ public struct SettingsView: View {
                 }
                 .controlSize(.mini)
             }
-        } else if !appState.isSpeakerEnrolled {
-            if appState.isSpeakerEnrollingPhrase {
+        } else {
+            if appState.isSpeakerEnrolledForCurrentMic {
+                EmptyView()
+            } else if appState.isSpeakerEnrollingPhrase {
                 ProgressView().controlSize(.mini)
             } else {
                 Button("Record phrase (\(appState.speakerEnrollProgress)/\(SpeakerVerifierController.requiredEnrollmentPhrases))") {
@@ -1595,14 +1594,15 @@ public struct SettingsView: View {
                 }
                 .controlSize(.mini)
             }
-        } else {
-            Button("Clear", role: .destructive) {
-                SpeakerVerifierController.shared.clearProfile()
-                appState.isSpeakerEnrolled = false
-                appState.speakerEnrollProgress = 0
-                appState.speakerStatusNote = ""
+            if appState.isSpeakerEnrolled {
+                Button("Clear", role: .destructive) {
+                    SpeakerVerifierController.shared.clearProfile()
+                    appState.refreshSpeakerEnrollment()
+                    appState.speakerStatusNote = ""
+                }
+                .controlSize(.mini)
+                .help("Remove the voice profiles for every microphone")
             }
-            .controlSize(.mini)
         }
     }
 
@@ -1615,7 +1615,7 @@ public struct SettingsView: View {
             let verifier = SpeakerVerifierController.shared
             appState.isSpeakerDownloading = verifier.isDownloading
             appState.isSpeakerModelInstalled = verifier.isModelInstalled
-            appState.isSpeakerEnrolled = verifier.isEnrolled
+            appState.refreshSpeakerEnrollment()
             if ok && verifier.statusNote.isEmpty {
                 appState.speakerStatusNote = ""
             }
@@ -1633,8 +1633,7 @@ public struct SettingsView: View {
             appState.speakerStatusNote = ""
             let result = await WakeAndSTTManager.shared.captureSpeakerEnrollmentSample()
             appState.isSpeakerEnrollingPhrase = false
-            appState.speakerEnrollProgress = result.enrolledCount
-            appState.isSpeakerEnrolled = SpeakerVerifierController.shared.isEnrolled || result.completed
+            appState.refreshSpeakerEnrollment()
             if result.completed {
                 appState.speakerStatusNote = ""
             } else if result.enrolledCount == previousCount {
@@ -1692,16 +1691,19 @@ public struct SettingsView: View {
     private var alwaysListeningRow: some View {
         let canEnable = AppState.canEnableAlwaysListening(
             hasDecisionKey: appState.hasGeminiDecisionKey || appState.hasJevKey,
-            isSpeakerEnrolled: appState.isSpeakerEnrolled
+            isSpeakerEnrolled: appState.isSpeakerEnrolledForCurrentMic
         )
+        let isPaused = appState.alwaysListeningEnabled && !appState.alwaysListeningActive
         return Toggle(isOn: $appState.alwaysListeningEnabled) {
             VStack(alignment: .leading, spacing: 1) {
                 Text("Always Listening")
-                Text(canEnable || appState.alwaysListeningEnabled
+                Text(isPaused
+                     ? "Paused (wake word only) · needs Voice ID on and enrolled for this mic, plus a Gemini Decision or Jev key"
+                     : canEnable
                      ? "No wake word needed · Voice ID + decision model filter side chatter"
-                     : "Requires Voice ID enrollment and a Gemini Decision or Jev key")
+                     : "Requires Voice ID enrollment for this mic and a Gemini Decision or Jev key")
                     .font(.caption2)
-                    .foregroundStyle(canEnable ? Color.secondary : Color.orange)
+                    .foregroundStyle(canEnable && !isPaused ? Color.secondary : Color.orange)
             }
         }
         .disabled(!canEnable && !appState.alwaysListeningEnabled)
@@ -1716,6 +1718,9 @@ public struct SettingsView: View {
         }
         if appState.isSpeakerEnrollingPhrase {
             return "Listening (~2.8s)… speak naturally in your normal voice."
+        }
+        if appState.isSpeakerEnrolled && !appState.isSpeakerEnrolledForCurrentMic {
+            return "Enrolled on another mic · record 3 phrases to add this one."
         }
         if appState.isSpeakerEnrolled {
             return "Enrolled · stores only a ~1 KB local fingerprint, zero audio saved."

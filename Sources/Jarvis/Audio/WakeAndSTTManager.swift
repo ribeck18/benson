@@ -2145,7 +2145,12 @@ public final class WakeAndSTTManager {
         (phase == .sleeping || phase == .error) && !isCommandActive && !hasRunningTask
     }
 
-    /// Always Listening was switched off: close the always-on open mic so only the wake word wakes Benson.
+    /// A finished task leaves the phase at `.error` after an API failure; the open mic must keep working from there.
+    nonisolated static func canStartOpenMicCapture(phase: JarvisPhase, hasRunningTask: Bool) -> Bool {
+        (phase == .sleeping || phase == .error) && !hasRunningTask
+    }
+
+    /// Always Listening was switched off or paused: close the always-on open mic so only the wake word wakes Benson.
     /// Idle → go dormant now (same as "go to sleep"). Busy → let the task finish, then the normal 60s
     /// idle timer (which never runs while always-on is enabled) puts the session to sleep.
     public func alwaysListeningDidTurnOff() {
@@ -2159,7 +2164,7 @@ public final class WakeAndSTTManager {
             idleSleepTimer?.cancel()
             idleSleepTimer = nil
             JarvisOrchestrator.shared.sleepListening(
-                reason: "Always Listening off — say \"\(state.wakeWord)\" to wake"
+                reason: "Always Listening \(state.alwaysListeningEnabled ? "paused" : "off") — say \"\(state.wakeWord)\" to wake"
             )
         } else {
             resetOpenSessionIdleTimer()
@@ -2174,7 +2179,7 @@ public final class WakeAndSTTManager {
                 try? await Task.sleep(nanoseconds: 60_000_000_000)
                 guard !Task.isCancelled, let self else { return }
                 let state = AppState.shared
-                guard state.isSessionAwake, !state.alwaysListeningEnabled else { return }
+                guard state.isSessionAwake, !state.alwaysListeningActive else { return }
                 if Self.isIdleForSessionSleep(
                     phase: state.phase,
                     isCommandActive: self.isCommandActive,
@@ -2434,6 +2439,7 @@ public final class WakeAndSTTManager {
 
         // Next-word `guess` pre-open boost: only fire when Earlybird's latest committed words AND predicted continuation are confident.
         if isCommandActive,
+           !mustVerifyBeforeActing,
            !isSteeringCapture,
            !isLiveDictating,
            !hasFiredSpeculativeTarget,
@@ -2470,7 +2476,8 @@ public final class WakeAndSTTManager {
         }
 
         // 1. Skydive-style Draft-and-Cancel (fires when no post-VAD STT refinement will rewrite rare names)
-        if shouldUseSpeculativeDraft(),
+        if !mustVerifyBeforeActing,
+           shouldUseSpeculativeDraft(),
            !isSteeringCapture && !isLiveDictating && !isLiveScrollingPure && !hasFiredSpeculativeDraft && !isTrailing,
            silenceMs >= (usingEarlybird ? 240 : 260), sinceTextMs >= 130,
            wordCount >= 4,
@@ -2769,7 +2776,7 @@ public final class WakeAndSTTManager {
                 }
 
                 // Skydive-style mid-speech pre-launch for apps/websites (only when multi-word continuation is confident)
-                if !isSteeringCapture && !isLiveDictating && !isLiveScrollingPure && !hasFiredSpeculativeTarget,
+                if !mustVerifyBeforeActing && !isSteeringCapture && !isLiveDictating && !isLiveScrollingPure && !hasFiredSpeculativeTarget,
                    Self.isEarlybirdConfidentForSpeculativePreOpen(latestEarlybirdUpdate),
                    let target = Self.extractSpeculativeTarget(from: cmd) {
                     hasFiredSpeculativeTarget = true
@@ -2840,7 +2847,7 @@ public final class WakeAndSTTManager {
            appState.phase != .confirming,
            !DarianTTSPlayer.shared.isSpeaking,
            !tailText.isEmpty {
-            if appState.phase == .sleeping && !JarvisOrchestrator.shared.hasRunningTask {
+            if Self.canStartOpenMicCapture(phase: appState.phase, hasRunningTask: JarvisOrchestrator.shared.hasRunningTask) {
                 if tailText.count >= 3 || allowShortScrollCue {
                     activateCommandCapture(
                         initialCommand: fullText,
@@ -2976,7 +2983,7 @@ public final class WakeAndSTTManager {
     /// Streams newly finalized words directly to `onLiveDictationDelta` while holding back the
     /// currently-mutating final partial word (flushed cleanly on `isFinal` / EOS) to avoid typos.
     private func processLiveDictationPartial(_ cmd: String, isFinal: Bool) {
-        guard let match = Self.parseLiveDictation(from: cmd) else { return }
+        guard !mustVerifyBeforeActing, let match = Self.parseLiveDictation(from: cmd) else { return }
 
         // Require explicit wake-word, manual trigger, OR an explicit target box ("type in the chat ...")
         // so casual open-mic chatter ("type of thing") never starts typing randomly!
@@ -3067,7 +3074,7 @@ public final class WakeAndSTTManager {
             if !isLiveDictating {
                 processLiveScrollPartial(latestCommandText, fullText: baseline.isEmpty ? latestCommandText : baseline)
             }
-            if !isLiveDictating && !isLiveScrollingPure, let target = Self.extractSpeculativeTarget(from: latestCommandText) {
+            if !mustVerifyBeforeActing && !isLiveDictating && !isLiveScrollingPure, let target = Self.extractSpeculativeTarget(from: latestCommandText) {
                 hasFiredSpeculativeTarget = true
                 onSpeculativeTarget?(target)
             }
@@ -3177,6 +3184,20 @@ public final class WakeAndSTTManager {
     /// Always Listening: open-mic utterances (not wake word / PTT / manual / stop) must pass Voice ID strictly.
     nonisolated static func requiresStrictSpeakerCheck(alwaysListening: Bool, fromOpenSession: Bool, isStopOrScroll: Bool) -> Bool {
         alwaysListening && fromOpenSession && !isStopOrScroll
+    }
+
+    /// Always Listening: live partials from the open mic haven't passed Voice ID yet, so nothing may act on them
+    /// (no live typing, app/site pre-opening, or draft requests) until the finished utterance is verified.
+    nonisolated static func mustVerifyBeforeActing(alwaysListening: Bool, viaWakeWord: Bool, viaManualTrigger: Bool) -> Bool {
+        alwaysListening && !viaWakeWord && !viaManualTrigger
+    }
+
+    private var mustVerifyBeforeActing: Bool {
+        Self.mustVerifyBeforeActing(
+            alwaysListening: AppState.shared.alwaysListeningActive,
+            viaWakeWord: capturedViaWakeWord,
+            viaManualTrigger: capturedViaManualTrigger
+        )
     }
 
     /// Never fails open: a check with no score (model unavailable / not enrolled for this device) is rejected.
@@ -3332,14 +3353,15 @@ public final class WakeAndSTTManager {
                 isStopOrScroll: wasPureLiveScroll || Self.isExplicitStopIntent(cmd, wakeWord: wakeWord)
             )
         let strictAlwaysOn = Self.requiresStrictSpeakerCheck(
-            alwaysListening: AppState.shared.alwaysListeningEnabled,
+            alwaysListening: AppState.shared.alwaysListeningActive,
             fromOpenSession: fromOpenSession,
             isStopOrScroll: wasPureLiveScroll || Self.isExplicitStopIntent(cmd, wakeWord: wakeWord)
         )
         let speakerVerifyTask: Task<(accepted: Bool, score: Float?), Never>?
-        if strictAlwaysOn && !speakerReady {
+        if strictAlwaysOn && (!speakerReady || pcmSnapshot.isEmpty) {
             speakerVerifyTask = Task { (accepted: false, score: nil) }
-        } else if shouldVerifySpeaker {
+        } else if strictAlwaysOn || shouldVerifySpeaker {
+            // Strict mode has no minimum length: short clips are scored too, and ones too short to score are rejected.
             speakerVerifyTask = Task {
                 let check = await SpeakerVerifierController.shared.verify(pcm16k: pcmSnapshot, deviceID: speakerDeviceUID)
                 return strictAlwaysOn ? Self.strictSpeakerVerdict(check) : check

@@ -88,11 +88,12 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
             let verifier = SpeakerVerifierController.shared
             let appState = AppState.shared
             appState.isSpeakerModelInstalled = verifier.isModelInstalled
-            appState.isSpeakerEnrolled = verifier.isEnrolled
+            appState.refreshSpeakerEnrollment()
             appState.isSpeakerDownloading = verifier.isDownloading
             appState.speakerStatusNote = verifier.statusNote
         }
         SpeakerVerifierController.shared.setEnabled(state.useSpeakerVerification)
+        SpeakerVerifierController.shared.startMonitoringDefaultInput()
 
         SpeechEnhancerController.shared.onStateChanged = {
             let enhancer = SpeechEnhancerController.shared

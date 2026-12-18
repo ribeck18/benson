@@ -45,6 +45,69 @@ final class AlwaysListeningTests: XCTestCase {
         XCTAssertFalse(WakeAndSTTManager.isIdleForSessionSleep(phase: .sleeping, isCommandActive: false, hasRunningTask: true))
     }
 
+    func testOpenMicStillCapturesAfterAPIError() {
+        XCTAssertTrue(WakeAndSTTManager.canStartOpenMicCapture(phase: .sleeping, hasRunningTask: false))
+        // A failed request leaves the phase at .error; the open mic must not go deaf
+        XCTAssertTrue(WakeAndSTTManager.canStartOpenMicCapture(phase: .error, hasRunningTask: false))
+        XCTAssertFalse(WakeAndSTTManager.canStartOpenMicCapture(phase: .sleeping, hasRunningTask: true))
+        XCTAssertFalse(WakeAndSTTManager.canStartOpenMicCapture(phase: .confirming, hasRunningTask: false))
+    }
+
+    func testUnverifiedOpenMicPartialsNeverAct() {
+        XCTAssertTrue(WakeAndSTTManager.mustVerifyBeforeActing(alwaysListening: true, viaWakeWord: false, viaManualTrigger: false))
+        // Wake word / manual / PTT captures keep the live fast paths
+        XCTAssertFalse(WakeAndSTTManager.mustVerifyBeforeActing(alwaysListening: true, viaWakeWord: true, viaManualTrigger: false))
+        XCTAssertFalse(WakeAndSTTManager.mustVerifyBeforeActing(alwaysListening: true, viaWakeWord: false, viaManualTrigger: true))
+        // Mode off: unchanged behavior
+        XCTAssertFalse(WakeAndSTTManager.mustVerifyBeforeActing(alwaysListening: false, viaWakeWord: false, viaManualTrigger: false))
+    }
+
+    /// Losing any requirement pauses the mode and closes the open mic, but keeps the saved preference.
+    @MainActor
+    func testModePausesWhenARequirementIsMissing() throws {
+        try XCTSkipUnless(SpeakerVerifierController.isSupportedOnThisOS)
+        let state = AppState.shared
+        let saved = (state.alwaysListeningEnabled, state.useSpeakerVerification, state.isSpeakerEnrolledForCurrentMic,
+                     state.hasJevKey, state.hasGeminiDecisionKey, state.isSessionAwake, state.enableChimes)
+        let defaults = UserDefaults.standard
+        let keys = ["jarvis.alwaysListening", "jarvis.useSpeakerVerification", "jarvis.enableChimes"]
+        let savedDefaults = keys.map { defaults.object(forKey: $0) }
+        defer {
+            state.alwaysListeningEnabled = saved.0
+            state.useSpeakerVerification = saved.1
+            state.isSpeakerEnrolledForCurrentMic = saved.2
+            state.hasJevKey = saved.3
+            state.hasGeminiDecisionKey = saved.4
+            state.isSessionAwake = saved.5
+            state.enableChimes = saved.6
+            for (key, value) in zip(keys, savedDefaults) { defaults.set(value, forKey: key) }
+        }
+
+        state.enableChimes = false
+        state.hasGeminiDecisionKey = false
+        let requirements: [(name: String, set: (Bool) -> Void)] = [
+            ("decision key", { state.hasJevKey = $0 }),
+            ("Voice ID", { state.useSpeakerVerification = $0 }),
+            ("profile for this mic", { state.isSpeakerEnrolledForCurrentMic = $0 })
+        ]
+        requirements.forEach { $0.set(true) }
+        for requirement in requirements {
+            state.alwaysListeningEnabled = true
+            XCTAssertTrue(state.alwaysListeningActive, requirement.name)
+            XCTAssertTrue(state.isSessionAwake, requirement.name)
+
+            requirement.set(false)
+            XCTAssertFalse(state.alwaysListeningActive, requirement.name)
+            XCTAssertFalse(state.isSessionAwake, requirement.name)
+            XCTAssertTrue(state.alwaysListeningEnabled, requirement.name)
+
+            // Back again: in effect, but stays dormant until the wake word
+            requirement.set(true)
+            XCTAssertTrue(state.alwaysListeningActive, requirement.name)
+            XCTAssertFalse(state.isSessionAwake, requirement.name)
+        }
+    }
+
     func testCanEnableRequiresDecisionKeyAndEnrolledVoice() {
         XCTAssertFalse(AppState.canEnableAlwaysListening(hasDecisionKey: false, isSpeakerEnrolled: true))
         XCTAssertFalse(AppState.canEnableAlwaysListening(hasDecisionKey: true, isSpeakerEnrolled: false))

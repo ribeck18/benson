@@ -98,7 +98,7 @@ public final class StatusPillController {
 
     private static func isAlwaysOnIndicatorActive(appState: AppState) -> Bool {
         shouldShowAlwaysOnIndicator(
-            alwaysListening: appState.alwaysListeningEnabled,
+            alwaysListening: appState.alwaysListeningActive,
             isSessionAwake: appState.isSessionAwake,
             isWakeListeningEnabled: appState.isWakeListeningEnabled
         )
@@ -132,7 +132,7 @@ public final class StatusPillController {
             .store(in: &cancellables)
 
         // Always Listening reminder: keep the orb up while the always-on mic is open
-        appState.$alwaysListeningEnabled
+        appState.$alwaysListeningActive
             .combineLatest(appState.$isSessionAwake, appState.$isWakeListeningEnabled)
             .removeDuplicates { $0 == $1 }
             .receive(on: RunLoop.main)

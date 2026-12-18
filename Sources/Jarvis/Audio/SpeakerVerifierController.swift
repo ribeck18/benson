@@ -68,6 +68,7 @@ public final class SpeakerVerifierController {
     private var pendingEnrollEmbeddings: [String: [[Float]]] = [:]
     private var activeDownloadTask: Task<Bool, Never>?
     private var warmLoadTask: Task<Void, Never>?
+    private var defaultInputListener: AudioObjectPropertyListenerBlock?
 
     public private(set) var isModelInstalled: Bool = false
     public private(set) var isDownloading: Bool = false
@@ -607,6 +608,28 @@ public final class SpeakerVerifierController {
             && !isPTT
             && !isManual
             && !isStopOrScroll
+    }
+
+    /// Fires `onStateChanged` when the default microphone changes, since voice profiles are stored per device.
+    public func startMonitoringDefaultInput() {
+        guard defaultInputListener == nil else { return }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let listener = Self.makeDefaultInputListener(for: self)
+        if AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, .main, listener) == noErr {
+            defaultInputListener = listener
+        }
+    }
+
+    private nonisolated static func makeDefaultInputListener(
+        for controller: SpeakerVerifierController
+    ) -> AudioObjectPropertyListenerBlock {
+        { [weak controller] _, _ in
+            Task { @MainActor in controller?.onStateChanged?() }
+        }
     }
 
     /// Reads the CoreAudio default input device UID, falling back to `"default"`.
