@@ -86,6 +86,37 @@ public final class StatusPillController {
         }
     }
 
+    /// Always Listening keeps the orb pinned at the top of the screen as a reminder that the mic is open,
+    /// but only while it is actually listening: not after "go to sleep" or with the mic switched off.
+    public nonisolated static func shouldShowAlwaysOnIndicator(
+        alwaysListening: Bool,
+        isSessionAwake: Bool,
+        isWakeListeningEnabled: Bool
+    ) -> Bool {
+        alwaysListening && isSessionAwake && isWakeListeningEnabled
+    }
+
+    private static func isAlwaysOnIndicatorActive(appState: AppState) -> Bool {
+        shouldShowAlwaysOnIndicator(
+            alwaysListening: appState.alwaysListeningEnabled,
+            isSessionAwake: appState.isSessionAwake,
+            isWakeListeningEnabled: appState.isWakeListeningEnabled
+        )
+    }
+
+    /// True when the only reason to show the panel is the Always Listening reminder (orb only, no pill).
+    fileprivate static func isAlwaysOnIdleOnly(appState: AppState, isGuideActive: Bool) -> Bool {
+        isAlwaysOnIndicatorActive(appState: appState)
+            // .error is included so a stale error never pins an "Error" pill on screen in always-on mode
+            && (appState.phase == .sleeping || appState.phase == .error)
+            && appState.pendingConfirmation == nil
+            && !appState.canUndoLastTask
+            && !appState.isScreenRecording
+            && (appState.screenRecordingCountdown ?? 0) == 0
+            && appState.backgroundPiPThumbnail == nil
+            && !isGuideActive
+    }
+
     private init() {}
 
     public func start(appState: AppState) {
@@ -96,6 +127,16 @@ public final class StatusPillController {
             .combineLatest(GuideModeController.shared.$activeSteps)
             .receive(on: RunLoop.main)
             .sink { [weak self] _, _ in
+                self?.sync(appState: appState)
+            }
+            .store(in: &cancellables)
+
+        // Always Listening reminder: keep the orb up while the always-on mic is open
+        appState.$alwaysListeningEnabled
+            .combineLatest(appState.$isSessionAwake, appState.$isWakeListeningEnabled)
+            .removeDuplicates { $0 == $1 }
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
                 self?.sync(appState: appState)
             }
             .store(in: &cancellables)
@@ -206,7 +247,7 @@ public final class StatusPillController {
         try? await Task.sleep(nanoseconds: 25_000_000)
         defer {
             self.isTemporarilyDodged = false
-            panel.ignoresMouseEvents = false
+            self.applyMouseInteractivity(appState: AppState.shared)
             if self.isActiveState(appState: AppState.shared) {
                 panel.orderFrontRegardless()
             }
@@ -237,9 +278,21 @@ public final class StatusPillController {
             || (appState.screenRecordingCountdown ?? 0) > 0
             || appState.canUndoLastTask
             || GuideModeController.shared.isActive
+            || Self.isAlwaysOnIndicatorActive(appState: appState)
+    }
+
+    /// The idle always-on orb is a passive reminder: let clicks fall through to whatever app is underneath.
+    private func applyMouseInteractivity(appState: AppState) {
+        panel?.ignoresMouseEvents = Self.isAlwaysOnIdleOnly(
+            appState: appState,
+            isGuideActive: GuideModeController.shared.isActive
+        )
     }
 
     private func desiredPanelHeight(for appState: AppState) -> CGFloat {
+        if Self.isAlwaysOnIdleOnly(appState: appState, isGuideActive: GuideModeController.shared.isActive) {
+            return 46
+        }
         if appState.pendingConfirmation != nil {
             return 248
         }
@@ -325,6 +378,9 @@ public final class StatusPillController {
 
         let existing = ensurePanelCreated(appState: appState, initialFrame: frame)
         existing.sharingType = appState.stealthOnScreenShare ? .none : .readOnly
+        if !isTemporarilyDodged {
+            applyMouseInteractivity(appState: appState)
+        }
         if !visibilityState.isVisible {
             visibilityState.isVisible = true
         }
@@ -666,6 +722,10 @@ private struct SkydiveStatusWidgetView: View {
             && !guideController.isActive
     }
 
+    private var isAlwaysOnIdleOnly: Bool {
+        StatusPillController.isAlwaysOnIdleOnly(appState: appState, isGuideActive: guideController.isActive)
+    }
+
     private var statusTitle: String {
         StatusPillController.resolvedStatusTitle(
             phase: appState.phase,
@@ -693,6 +753,11 @@ private struct SkydiveStatusWidgetView: View {
         VStack(spacing: 3) {
             if isUndoChipOnly {
                 undoChip
+            } else if isAlwaysOnIdleOnly {
+                // Always Listening reminder: a still orb (no orbit animation, so ~0% idle GPU) and no pill text
+                VoiceReactiveOrbView(phase: appState.phase, isRecording: false, isActive: false)
+                    .opacity(0.9)
+                    .accessibilityLabel("Benson Always Listening is on")
             } else {
                 // 1. Luminous Organic Frosted-Blue Orb with crisp voice-reactive / pointer emblem inside
                 VoiceReactiveOrbView(

@@ -23,6 +23,17 @@ final class AlwaysListeningTests: XCTestCase {
         XCTAssertEqual(match.score, 0.74)
     }
 
+    func testAlwaysOnIndicatorShowsOnlyWhileAlwaysOnMicIsOpen() {
+        // On and listening: the orb stays pinned at the top of the screen
+        XCTAssertTrue(StatusPillController.shouldShowAlwaysOnIndicator(alwaysListening: true, isSessionAwake: true, isWakeListeningEnabled: true))
+        // "Go to sleep" pauses always-on until the wake word, so the reminder goes away
+        XCTAssertFalse(StatusPillController.shouldShowAlwaysOnIndicator(alwaysListening: true, isSessionAwake: false, isWakeListeningEnabled: true))
+        // Mic switched off: nothing is listening
+        XCTAssertFalse(StatusPillController.shouldShowAlwaysOnIndicator(alwaysListening: true, isSessionAwake: true, isWakeListeningEnabled: false))
+        // Mode off: an ordinary open session keeps the old show-only-while-busy behavior
+        XCTAssertFalse(StatusPillController.shouldShowAlwaysOnIndicator(alwaysListening: false, isSessionAwake: true, isWakeListeningEnabled: true))
+    }
+
     func testCanEnableRequiresDecisionKeyAndEnrolledVoice() {
         XCTAssertFalse(AppState.canEnableAlwaysListening(hasDecisionKey: false, isSpeakerEnrolled: true))
         XCTAssertFalse(AppState.canEnableAlwaysListening(hasDecisionKey: true, isSpeakerEnrolled: false))
